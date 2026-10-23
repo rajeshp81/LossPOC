@@ -1,0 +1,29 @@
+[
+ {
+  "quoteId": "Q-DEMO-11B",
+  "documents": 1,
+  "claims": 3,
+  "insuredName": "Acme Widgets (synthetic)",
+  "valuationDate": "2024-09-30",
+  "pendingReview": 1,
+  "updatedAt": "2026-10-23T01:14:09.188+00:00"
+ },
+ {
+  "quoteId": "Q-DEMO-11",
+  "documents": 2,
+  "claims": 7,
+  "insuredName": "Beta Tooling (synthetic)",
+  "valuationDate": "2024-09-30",
+  "pendingReview": 1,
+  "updatedAt": "2026-10-23T01:11:25.612+00:00"
+ },
+ {
+  "quoteId": "Q-SAMPLE-10",
+  "documents": 2,
+  "claims": 27,
+  "insuredName": "Zeta Landscaping (synthetic)",
+  "valuationDate": "2025-10-03",
+  "pendingReview": 0,
+  "updatedAt": "2026-10-22T22:21:25.527+00:00"
+ }
+]

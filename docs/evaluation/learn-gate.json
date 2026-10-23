@@ -1,0 +1,32 @@
+{
+  "learnGateVersion": "learn-gate-0.1.0",
+  "description": "Publish gate for learned carrier format specs (ADR 0007 as amended in the 06/06b reviews). A spec learned from a document is published only when its replay on that document has 0 hard rule failures, no unmapped headers, no normalization or lint issues, a claim number on every claim row, and then either (a) every required field present and a printed subtotal or grand total reconciling (R-10/R-12), or (b) for spreadsheets only, no printed total contradicting the rows, at least minCoverage of the required fields present, and the carrier named by the submission. Required-field semantics: document.* present; period.* present on every policy period; claim.* present on at least one claim (alwaysRequired claim fields on every claim). Values supplied by the submission context (lineage extractor 'context') count as present: conditionalFromContext lists the fields a spreadsheet may take from the context instead of printing them. Code: LossRun.Learning.LearnGate (reads this file; never the other way round).",
+  "requiredFields": [
+    "document.carrierName",
+    "document.valuationDate",
+    "period.policyNumber",
+    "period.effectiveDate",
+    "period.expirationDate",
+    "claim.claimNumber",
+    "claim.dateOfInjury",
+    "claim.status",
+    "claim.indemnity.paid",
+    "claim.medical.paid",
+    "claim.total.incurred"
+  ],
+  "alwaysRequired": ["claim.claimNumber"],
+  "totalsRules": ["R-10", "R-12"],
+  "fileKinds": {
+    "pdf": {
+      "requirePrintedTotals": true,
+      "minCoverage": 1.0,
+      "requireCarrierFromContext": false
+    },
+    "spreadsheet": {
+      "requirePrintedTotals": false,
+      "minCoverage": 0.8,
+      "requireCarrierFromContext": true,
+      "conditionalFromContext": ["document.valuationDate", "period.effectiveDate", "period.expirationDate"]
+    }
+  }
+}

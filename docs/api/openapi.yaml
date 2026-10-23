@@ -1,0 +1,1578 @@
+openapi: 3.1.0
+info:
+  title: LossRun POC API
+  version: 1.0.0-poc
+  summary: Workers' comp loss run ingestion — uploads, streaming progress, extracted documents with lineage, review queue, format registry.
+  description: |
+    Brief 07, first cut of the "API spec & sample code" deliverable (docs/requirements/poc-requirements.md).
+    DTOs live in `src/LossRun.Api.Contracts` and are kept in sync with this file by `ApiContractTests`.
+    JSON is camelCase, enums are camelCase strings, nulls are omitted.
+
+    **Auth.** Entra ID bearer tokens with app roles `Applicant`, `Underwriter`, `UWManager`, `Admin`.
+    The external demo host runs `LOSSRUN_DEV_AUTH=basic` (HTTP Basic; users in Key Vault). Nothing is anonymous.
+    Applicants see only their own uploads; reviews are for Underwriter/UWManager/Admin.
+servers:
+  - url: https://<function-app>.azurewebsites.net/api/v1
+    description: POC Function App (East US 2)
+security:
+  - entra: []
+  - basic: []
+tags:
+  - name: uploads
+  - name: documents
+  - name: reviews
+  - name: formats
+  - name: webhooks
+  - name: chat
+  - name: integration
+paths:
+  /uploads:
+    post:
+      tags: [uploads]
+      operationId: createUpload
+      summary: Accept an upload and start processing.
+      description: |
+        Returns 202 with the upload id at once; processing runs in a Durable Functions orchestration.
+        Idempotent per caller: the same `Idempotency-Key`, or (without a key) the same file names and content, from the same caller returns the existing upload (`existing: true`).
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string, maxLength: 200 }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: array
+                  items: { type: string, format: binary }
+                  description: One or more files (PDF, image, XLSX/XLS/CSV, ZIP; encrypted PDFs are tried with the configured passwords).
+                quoteId: { type: string }
+                carrierHint: { type: string, description: Carrier the submission names; overrides a format's declared carrier and routes to review on mismatch. }
+                valuationDate: { type: string, format: date, description: Used only when the document prints no valuation date (lineage extractor context). }
+                policyPeriods: { type: string, description: 'JSON array of ContextPeriod; fills policy dates the document does not print, matched by policy number.' }
+                payrollByPeriod: { type: string, description: 'JSON array of PeriodExposure (payroll in dollars); merged into the quote context (report 10 answer 1).' }
+                fteByPeriod: { type: string, description: 'JSON array of PeriodExposure (FTE count); merged into the quote context.' }
+                lastDayWorked: { type: string, format: date, description: Account-level last day worked; merged into the quote context. }
+                workspaceId: { type: string, description: 'Ad-hoc chat workspace (POST /workspaces) the files belong to instead of a quote; not with quoteId (400); absent or another user''s 404, expired 410.' }
+              required: [file]
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BlobUploadRequest'
+      responses:
+        '202':
+          description: Accepted.
+          headers:
+            Location: { schema: { type: string }, description: statusUrl }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UploadAccepted' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /uploads/{uploadId}:
+    get:
+      tags: [uploads]
+      operationId: getUpload
+      summary: Upload manifest — every file and segment with classification, status, reason, routing badge and cost.
+      parameters: [{ $ref: '#/components/parameters/uploadId' }]
+      responses:
+        '200':
+          description: The manifest.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UploadManifest' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /uploads/{uploadId}/status:
+    get:
+      tags: [uploads]
+      operationId: getUploadStatus
+      summary: Latest progress of the upload and of each loss-run document (polling fallback for the event stream).
+      parameters: [{ $ref: '#/components/parameters/uploadId' }]
+      responses:
+        '200':
+          description: Status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UploadStatusView' }
+        '404': { $ref: '#/components/responses/Error' }
+  /uploads/{uploadId}/events:
+    get:
+      tags: [uploads]
+      operationId: streamUploadEvents
+      summary: Server-Sent Events of progress changes.
+      description: |
+        `event: progress` with an `UploadStatusView` JSON payload whenever anything changes (500 ms poll), then
+        `event: end` with `{ "status": ... }` when the upload is completed or awaiting review. The stream closes after
+        about 200 s (front-end limit 230 s); reconnect or fall back to `/status`.
+      parameters: [{ $ref: '#/components/parameters/uploadId' }]
+      responses:
+        '200':
+          description: Event stream.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '404': { $ref: '#/components/responses/Error' }
+  /documents/{documentId}:
+    get:
+      tags: [documents]
+      operationId: getDocument
+      summary: Canonical loss run with cell-level lineage, rule outcomes, routing decision and cost.
+      parameters: [{ $ref: '#/components/parameters/documentId' }]
+      responses:
+        '200':
+          description: The document.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocumentResult' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /documents/{documentId}/source/pages/{page}:
+    get:
+      tags: [documents]
+      operationId: getPageImage
+      summary: Page image (PNG, 110 DPI) rendered server-side from the original PDF; page is 1-based within the document.
+      parameters: [{ $ref: '#/components/parameters/documentId' }, { $ref: '#/components/parameters/page' }]
+      responses:
+        '200':
+          description: PNG.
+          content:
+            image/png:
+              schema: { type: string, format: binary }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /documents/{documentId}/source/pages/{page}/layout:
+    get:
+      tags: [documents]
+      operationId: getPageLayout
+      summary: Graph slice of one page (paragraphs, tables, cells, words with polygons in the graph unit) for highlight overlays. For a spreadsheet the page is a sheet; its cells carry `a1` addresses and `sheets` lists the workbook's sheets (`[{ number, sheetName }]`, null for PDFs). The workbench renders that grid; page images exist for PDFs only (409 otherwise). Brief 13.
+      parameters: [{ $ref: '#/components/parameters/documentId' }, { $ref: '#/components/parameters/page' }]
+      responses:
+        '200':
+          description: Layout slice.
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        '404': { $ref: '#/components/responses/Error' }
+  /documents/{documentId}/quote-payload:
+    get:
+      tags: [documents]
+      operationId: getQuotePayload
+      summary: Normalized payload for the pricing engine (per-period counts and paid/reserve/incurred sums, raw claims). See quote-payload.md.
+      parameters: [{ $ref: '#/components/parameters/documentId' }]
+      responses:
+        '200':
+          description: Payload.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QuotePayload' }
+        '404': { $ref: '#/components/responses/Error' }
+  /reviews:
+    get:
+      tags: [reviews]
+      operationId: listReviews
+      summary: Review queue (Underwriter, UWManager, Admin).
+      parameters:
+        - name: state
+          in: query
+          schema: { type: string, enum: [pending, decided, expired, all], default: pending }
+      responses:
+        '200':
+          description: Review items, oldest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ReviewItem' }
+        '403': { $ref: '#/components/responses/Error' }
+  /reviews/{documentId}/decision:
+    post:
+      tags: [reviews]
+      operationId: decideReview
+      summary: Accept, override or reject; raises the ReviewDecision event on the upload orchestration.
+      description: |
+        Overrides set canonical fields by lineage path (lineage extractor becomes `manual`); values the format derived from an
+        overridden field are recomputed; every change is an audit event; the document is re-validated. `promoteToFormat`
+        (or accepting a `confirm-format` item) approves a shadow format.
+      parameters: [{ $ref: '#/components/parameters/documentId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReviewDecisionRequest' }
+      responses:
+        '202':
+          description: Decision recorded and raised.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReviewDecision' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /formats:
+    get:
+      tags: [formats]
+      operationId: listFormats
+      summary: Carrier format registry (hand and learned specs) with live status.
+      responses:
+        '200':
+          description: Formats.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/FormatSummary' }
+  /formats/{formatId}/versions/{version}/retire:
+    post:
+      tags: [formats]
+      operationId: retireFormat
+      summary: Retire a format version (Admin, UWManager) — hidden from matching, kept for lineage; audited.
+      parameters:
+        - name: formatId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: version
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Retired.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FormatSummary' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /formats/{formatId}:
+    get:
+      tags: [formats]
+      operationId: getFormat
+      summary: One format version (latest unless `version`), with the spec (docs/evaluation/carrier-format.schema.json).
+      parameters:
+        - name: formatId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: version
+          in: query
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Summary and spec.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  summary: { $ref: '#/components/schemas/FormatSummary' }
+                  spec: { type: object, additionalProperties: true }
+        '404': { $ref: '#/components/responses/Error' }
+  /quotes/{quoteId}/features:
+    get:
+      tags: [analytics]
+      operationId: getQuoteFeatures
+      summary: Baseline feature snapshot of a quote (every catalog metric, per period, per-claim flags, lineage) — cached; Underwriter, UWManager, Admin. Brief 10.
+      parameters:
+        - { $ref: '#/components/parameters/quoteId' }
+        - name: view
+          in: query
+          schema: { type: string, enum: [adjusted, reported], default: adjusted }
+          description: adjusted = current values (after overrides); reported = values before each field's first override.
+      responses:
+        '200':
+          description: Canonical snapshot JSON (byte-identical to the client twin's output for the same input).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FeatureSnapshot' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+  /quotes/{quoteId}/features/what-if:
+    post:
+      tags: [analytics]
+      operationId: quoteWhatIf
+      summary: Server recompute under a scenario — baseline, scenario and per-metric delta (parity with the client; pricing memo).
+      parameters: [{ $ref: '#/components/parameters/quoteId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WhatIfRequest' }
+      responses:
+        '200':
+          description: Baseline, scenario and deltas.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WhatIfResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /quotes/{quoteId}/claims:
+    get:
+      tags: [analytics]
+      operationId: getQuoteClaims
+      summary: The per-account claims payload (≤ 5,000 claims) the client what-if engine recomputes from, with baseline per-claim flags.
+      parameters:
+        - { $ref: '#/components/parameters/quoteId' }
+        - name: view
+          in: query
+          schema: { type: string, enum: [adjusted, reported], default: adjusted }
+      responses:
+        '200':
+          description: Engine input (amounts in integer cents) and flags.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QuoteClaims' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+  /quotes/{quoteId}/quote-payload:
+    get:
+      tags: [analytics]
+      operationId: getQuotePayloadV2
+      summary: Quote payload v2 for the pricing engine (supersedes /documents/{documentId}/quote-payload) — features (adjusted and reported), per-period aggregates, canonical claims with flags, lineage summary, catalog version. See quote-payload.md.
+      parameters: [{ $ref: '#/components/parameters/quoteId' }]
+      responses:
+        '200':
+          description: Payload v2.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QuotePayloadV2' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /catalog:
+    get:
+      tags: [analytics]
+      operationId: getCatalog
+      summary: The analytics catalog (docs/analytics/catalog.yaml as JSON) — metric definitions, units, tolerances, scenario parameters.
+      responses:
+        '200':
+          description: Catalog.
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+  /formats/reset:
+    post:
+      tags: [formats]
+      operationId: resetLearnedFormats
+      summary: Pre-bake-off reset — retires every learned format version (hand specs kept); Admin only; one formats.reset audit event (brief 08d, runbook).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string }
+                dryRun: { type: boolean, default: false }
+      responses:
+        '200':
+          description: The versions retired (or that would be, on a dry run).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  dryRun: { type: boolean }
+                  retired: { type: array, items: { type: string } }
+                  kept: { type: integer }
+                  at: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /webhooks/test:
+    post:
+      tags: [webhooks]
+      operationId: webhookTestSink
+      summary: Test sink for the outbound `upload.completed` webhook; authenticated by the HMAC signature.
+      security: []
+      parameters:
+        - name: X-LossRun-Signature
+          in: header
+          required: true
+          schema: { type: string, pattern: '^sha256=[0-9a-f]{64}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookEnvelope' }
+      responses:
+        '200': { description: Signature valid; stored. }
+        '401': { $ref: '#/components/responses/Error' }
+  /me:
+    get:
+      tags: [workbench]
+      operationId: getMe
+      summary: The caller as the API sees them (the UI's role-aware navigation). Brief 11.
+      responses:
+        '200':
+          description: Caller.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MeView' }
+        '401': { $ref: '#/components/responses/Error' }
+  /quotes:
+    get:
+      tags: [workbench]
+      operationId: listQuotes
+      summary: Quotes with loss-run documents, most recently updated first (the quote selector). Underwriting roles. Brief 11. Retired quotes are left out unless `includeRetired=true` (brief 13).
+      parameters:
+        - { name: includeRetired, in: query, required: false, schema: { type: boolean, default: false } }
+      responses:
+        '200':
+          description: Quotes.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/QuoteSummary' } }
+        '403': { $ref: '#/components/responses/Error' }
+  /quotes/{quoteId}:
+    patch:
+      tags: [workbench]
+      operationId: patchQuote
+      summary: Set a quote's display name and/or retire or restore it (UWManager, Admin). The quote id never changes and nothing is deleted; each change writes quote.rename / quote.retire / quote.restore to the audit ledger with the rationale. Brief 13 demo hygiene.
+      parameters:
+        - { $ref: '#/components/parameters/quoteId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QuoteLabelRequest' }
+      responses:
+        '200':
+          description: The label as stored.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QuoteLabel' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /quotes/{quoteId}/context:
+    get:
+      tags: [workbench]
+      operationId: getQuoteContext
+      summary: The quote's submission context (payroll / FTE per policy period, last day worked); empty when none was supplied. Report 10 answer 1.
+      parameters:
+        - { $ref: '#/components/parameters/quoteId' }
+      responses:
+        '200':
+          description: Context.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QuoteContext' }
+        '403': { $ref: '#/components/responses/Error' }
+    put:
+      tags: [workbench]
+      operationId: putQuoteContext
+      summary: Replaces the quote context (audited as quote.context). Feature snapshots key on it, so frequency and post-termination CT recompute. Uploads may also carry payrollByPeriod / fteByPeriod / lastDayWorked, which merge in.
+      parameters:
+        - { $ref: '#/components/parameters/quoteId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QuoteContext' }
+      responses:
+        '200':
+          description: The stored context.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QuoteContext' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /documents/{documentId}/audit:
+    get:
+      tags: [workbench]
+      operationId: getDocumentAudit
+      summary: The document's audit trail, newest first (dbo.vAuditTrail with the ledger transaction that committed each row). Underwriting roles.
+      parameters:
+        - { $ref: '#/components/parameters/documentId' }
+      responses:
+        '200':
+          description: Audit trail.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditTrailView' }
+        '403': { $ref: '#/components/responses/Error' }
+  /quotes/{quoteId}/audit:
+    get:
+      tags: [workbench]
+      operationId: getQuoteAudit
+      summary: The quote's audit trail — its documents' events and quote-level events (context, flag push, follow-ups, memo export; FieldPath quotes/{quoteId}).
+      parameters:
+        - { $ref: '#/components/parameters/quoteId' }
+      responses:
+        '200':
+          description: Audit trail.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditTrailView' }
+        '403': { $ref: '#/components/responses/Error' }
+  /costs:
+    get:
+      tags: [workbench]
+      operationId: getCosts
+      summary: POC-to-date metered cost by path and carrier, and per-document cost lines (cost-tracking.md §3). Reconciliation to the bill is brief 13 (null until then).
+      responses:
+        '200':
+          description: Cost summary.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CostSummary' }
+        '403': { $ref: '#/components/responses/Error' }
+  /quotes/{quoteId}/memo:
+    get:
+      tags: [workbench]
+      operationId: getQuoteMemo
+      summary: The pricing memo for the quote — Word (default) or its JSON twin. PDF is produced by the export pipeline (LibreOffice headless; docs/analytics/memo-pdf.md). Audited.
+      parameters:
+        - { $ref: '#/components/parameters/quoteId' }
+        - name: format
+          in: query
+          schema: { type: string, enum: [docx, json], default: docx }
+      responses:
+        '200':
+          description: The memo.
+          content:
+            application/vnd.openxmlformats-officedocument.wordprocessingml.document: {}
+            application/json: {}
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /quotes/{quoteId}/flags:
+    post:
+      tags: [workbench]
+      operationId: pushQuoteFlags
+      summary: Pushes the account's per-claim flags to the quote. Recorded and audited (quote.flags.pushed); delivery over Service Bus is brief 12b.
+      parameters:
+        - { $ref: '#/components/parameters/quoteId' }
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FlagPushRequest' }
+      responses:
+        '200':
+          description: What was pushed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FlagPushResult' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /quotes/{quoteId}/follow-ups:
+    get:
+      tags: [workbench]
+      operationId: listFollowUps
+      summary: Follow-up actions assigned on the quote, newest first.
+      parameters:
+        - { $ref: '#/components/parameters/quoteId' }
+      responses:
+        '200':
+          description: Follow-ups.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/FollowUp' } }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      tags: [workbench]
+      operationId: assignFollowUp
+      summary: Assigns a follow-up (request a missing year, confirm a reserve, …); audited as quote.followup.
+      parameters:
+        - { $ref: '#/components/parameters/quoteId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FollowUpRequest' }
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FollowUp' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /chat/turns:
+    post:
+      tags: [chat]
+      operationId: chatTurn
+      summary: Ask a question over the documents and claims in one scope (brief 12).
+      description: |
+        The scope (org | quote | workspace) comes from the body and the caller's role; the server injects it into every tool
+        (search_documents, query_claims, compute_metric) and post-filters every result, so the model cannot widen it.
+        Applicants may only use their own workspace (403 otherwise); Underwriters may use quote and workspace; org-wide is UWManager and Admin only.
+        With `Accept: text/event-stream` the response is Server-Sent Events: `tool` (ChatToolCall, as each tool finishes),
+        `delta` ({ text }, answer text as generated), then `final` (ChatTurnResult) or `error` (ApiError).
+        Every turn is written to dbo.ChatTurn (append-only ledger) with an audit event and its usage events.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatTurnRequest' }
+      responses:
+        '200':
+          description: The finished turn (JSON), or the event stream.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChatTurnResult' }
+            text/event-stream:
+              schema: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /chat/conversations/{conversationId}:
+    get:
+      tags: [chat]
+      operationId: getConversation
+      summary: The caller's own conversation, oldest turn first (another user's is 404).
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Conversation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChatConversation' }
+        '404': { $ref: '#/components/responses/Error' }
+  /workspaces:
+    post:
+      tags: [chat]
+      operationId: createWorkspace
+      summary: Creates an ad-hoc workspace (private to the caller, expires after Chat:WorkspaceTtlHours, default 72).
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WorkspaceRequest' }
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChatWorkspace' }
+  /workspaces/{workspaceId}:
+    get:
+      tags: [chat]
+      operationId: getWorkspace
+      summary: The caller's workspace (404 absent or another user's, 410 deleted or expired).
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Workspace.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChatWorkspace' }
+        '404': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [chat]
+      operationId: deleteWorkspace
+      summary: Deletes the caller's workspace (audited); its chunks leave the index. Uploads stay in Blob (ADR 0005).
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Deleted. }
+        '404': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+  /reviews/{documentId}/reopen:
+    post:
+      tags: [reviews]
+      operationId: reopenReview
+      summary: Sends a processed document back to review (11 Answers 2). Underwriter, UWManager, Admin.
+      description: |
+        Creates a pending document-review item with `reopened: true`, sets the document's `reviewState` to `reopened`,
+        and writes a `review.reopened` audit event with the reason. Nothing else changes until a decision; the decision
+        (`POST /reviews/{documentId}/decision`) applies at once, outside the finished upload orchestration.
+      parameters:
+        - { name: documentId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReopenRequest' }
+      responses:
+        '201':
+          description: Reopened.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReviewItem' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /documents/{documentId}/overrides:
+    post:
+      tags: [documents]
+      operationId: overrideValues
+      summary: An underwriter's override on a processed document (outside a review).
+      description: |
+        Same command path as a review override: lineage `manual`, re-derived values, re-validation, audit rows, feature
+        snapshots of the quote invalidated, `review.decided` CloudEvent. 409 while the document has an open review, or
+        after 5 attempts when concurrent decisions keep taking the next revision.
+      parameters:
+        - { name: documentId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OverrideRequest' }
+      responses:
+        '200':
+          description: Applied.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OverrideResult' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /quotes/{quoteId}/annotations:
+    post:
+      tags: [integration]
+      operationId: annotateQuote
+      summary: Pushes a note to the quote record (audited as quote.annotation; delivered through the outbox).
+      parameters:
+        - { $ref: '#/components/parameters/quoteId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnnotationRequest' }
+      responses:
+        '201':
+          description: Recorded and queued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Annotation' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /quotes/{quoteId}/integration:
+    get:
+      tags: [integration]
+      operationId: quoteIntegration
+      summary: What was sent to the quote system for this quote (commands and events) and what it answered, newest first.
+      parameters:
+        - { $ref: '#/components/parameters/quoteId' }
+      responses:
+        '200':
+          description: Outbox rows.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/OutboxEntry' } }
+        '403': { $ref: '#/components/responses/Error' }
+  /integration/outbox:
+    get:
+      tags: [integration]
+      operationId: outbox
+      summary: The latest 500 outbox rows across quotes (operations view).
+      responses:
+        '200':
+          description: Outbox rows.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/OutboxEntry' } }
+        '403': { $ref: '#/components/responses/Error' }
+webhooks:
+  upload.completed:
+    post:
+      summary: Sent when every document of an upload is processed (completed or awaiting review).
+      description: 'Body signed with HMAC-SHA256 (`X-LossRun-Signature: sha256=<hex>`; secret in Key Vault `webhook-secret`); event name in `X-LossRun-Event`.'
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookEnvelope' }
+      responses:
+        '200': { description: Received. }
+components:
+  securitySchemes:
+    entra:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Entra ID access token for the API app registration; app roles Applicant | Underwriter | UWManager | Admin.
+    basic:
+      type: http
+      scheme: basic
+      description: Demo host only (LOSSRUN_DEV_AUTH=basic).
+  parameters:
+    uploadId:
+      name: uploadId
+      in: path
+      required: true
+      schema: { type: string, pattern: '^up-[0-9a-f]{20}$' }
+    documentId:
+      name: documentId
+      in: path
+      required: true
+      schema: { type: string }
+    quoteId:
+      name: quoteId
+      in: path
+      required: true
+      schema: { type: string }
+    page:
+      name: page
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+  responses:
+    Error:
+      description: Error.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+  schemas:
+    ApiError:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+    BlobUploadRequest:
+      type: object
+      required: [files]
+      properties:
+        files:
+          type: array
+          items:
+            type: object
+            required: [fileName, blobUrl]
+            properties:
+              fileName: { type: string }
+              blobUrl: { type: string, format: uri, description: A blob in the POC storage account (read with the app's identity). }
+        quoteId: { type: string }
+        carrierHint: { type: string }
+        valuationDate: { type: string, format: date }
+        policyPeriods:
+          type: array
+          items: { $ref: '#/components/schemas/ContextPeriod' }
+        payrollByPeriod: { type: array, items: { $ref: '#/components/schemas/PeriodExposure' } }
+        fteByPeriod: { type: array, items: { $ref: '#/components/schemas/PeriodExposure' } }
+        lastDayWorked: { type: string, format: date }
+    ContextPeriod:
+      type: object
+      required: [policyNumber]
+      properties:
+        policyNumber: { type: string }
+        effectiveDate: { type: string, format: date }
+        expirationDate: { type: string, format: date }
+    UploadAccepted:
+      type: object
+      required: [uploadId, statusUrl, eventsUrl, existing]
+      properties:
+        uploadId: { type: string }
+        statusUrl: { type: string }
+        eventsUrl: { type: string }
+        existing: { type: boolean }
+    SubmissionInfo:
+      type: object
+      required: [uploaderRole, uploaderId]
+      properties:
+        quoteId: { type: string }
+        carrierHint: { type: string }
+        uploaderRole: { type: string }
+        uploaderId: { type: string }
+        valuationDate: { type: string, format: date }
+        policyPeriods:
+          type: array
+          items: { $ref: '#/components/schemas/ContextPeriod' }
+        payrollByPeriod: { type: array, items: { $ref: '#/components/schemas/PeriodExposure' }, nullable: true }
+        fteByPeriod: { type: array, items: { $ref: '#/components/schemas/PeriodExposure' }, nullable: true }
+        lastDayWorked: { type: string, format: date, nullable: true }
+        workspaceId: { type: string, nullable: true, description: Set when the upload belongs to an ad-hoc chat workspace (brief 12). }
+    UploadManifest:
+      type: object
+      required: [uploadId, status, createdAt, submission, files, items]
+      properties:
+        uploadId: { type: string }
+        status: { type: string, enum: [received, processing, completed, awaiting-review, closed, failed] }
+        createdAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time }
+        submission: { $ref: '#/components/schemas/SubmissionInfo' }
+        files:
+          type: array
+          items: { $ref: '#/components/schemas/ManifestFile' }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ManifestItem' }
+        cost: { $ref: '#/components/schemas/UploadCost' }
+        firstClaimMs: { type: integer, description: Milliseconds after createdAt when the first loss-run claim was available. }
+        completedMs: { type: integer }
+    ManifestFile:
+      type: object
+      required: [fileName, sha256, sizeBytes, blobPath]
+      properties:
+        fileName: { type: string }
+        sha256: { type: string }
+        sizeBytes: { type: integer }
+        blobPath: { type: string }
+    ManifestItem:
+      type: object
+      required: [documentId, fileName, classification, status]
+      properties:
+        documentId: { type: string }
+        fileName: { type: string }
+        parentDocumentId: { type: string }
+        pageRange: { type: string }
+        classification: { type: string, description: LossRun, a classifier category (Payroll, Letter, …), or the file kind when unsupported. }
+        status: { type: string, enum: [processed, kept-not-processed, unsupported, processing, awaiting-review, rejected] }
+        reason: { type: string }
+        blobPath: { type: string }
+        routingTier: { type: string, description: ReplayAccepted | ReplayWithDelta | Learn | Review | Learned | Delta }
+        badge: { type: string, description: 'UI-ready routing badge, e.g. "format memory hit: … · 0 LLM calls"' }
+        formatRef: { type: string, description: formatId@version }
+        formatStatus: { type: string, enum: [shadow, active] }
+        claimCount: { type: integer }
+        costUsd: { type: number }
+        reviewKind: { type: string, enum: [document-review, confirm-format] }
+    UploadCost:
+      type: object
+      required: [totalUsd, llmCalls, embeddingCalls, pages, byDocument]
+      properties:
+        totalUsd: { type: number }
+        llmCalls: { type: integer }
+        embeddingCalls: { type: integer }
+        pages: { type: integer }
+        byDocument:
+          type: object
+          additionalProperties: { type: number }
+    UploadProgress:
+      type: object
+      required: [step, elapsedMs, costSoFar]
+      properties:
+        step: { type: string, description: 'upload: expand | parse | process | completed | awaiting-review | reviews-expired; document: fingerprint | route | replay | delta | learn | validate | done' }
+        documentId: { type: string }
+        elapsedMs: { type: integer }
+        costSoFar: { type: number }
+        detail: { type: string }
+    UploadStatusView:
+      type: object
+      required: [uploadId, runtimeStatus, documents]
+      properties:
+        uploadId: { type: string }
+        runtimeStatus: { type: string, description: Durable runtime status of the upload orchestration. }
+        upload: { $ref: '#/components/schemas/UploadProgress' }
+        documents:
+          type: array
+          items: { $ref: '#/components/schemas/UploadProgress' }
+    DocumentResult:
+      type: object
+      required: [documentId, uploadId, revision, document, ruleOutcomes]
+      properties:
+        documentId: { type: string }
+        uploadId: { type: string }
+        revision: { type: integer, description: 1 as extracted; +1 per review decision. }
+        document:
+          type: object
+          description: LossRunDocument per docs/evaluation/canonical-schema.json, including `lineage` keyed by field path.
+          additionalProperties: true
+        ruleOutcomes:
+          type: array
+          items: { $ref: '#/components/schemas/RuleOutcome' }
+        routing:
+          type: object
+          description: RoutingDecision (tier, reasons, formatRef, badge, formatStatus, shadowReplay, confirmNewFormat, model/embedding calls).
+          additionalProperties: true
+        formatRef: { type: string }
+        cost:
+          type: object
+          description: DocumentCost (cost-tracking.md) — costUsd, llmCalls, embeddingCalls, pages, tokens, breakdown lines.
+          additionalProperties: true
+        reviewState: { type: string }
+    RuleOutcome:
+      type: object
+      required: [ruleId, severity, status, message, affectedFields]
+      properties:
+        ruleId: { type: string }
+        severity: { type: string, enum: [hard, soft, flag] }
+        status: { type: string, enum: [pass, fail, notApplicable, notInformative] }
+        message: { type: string }
+        affectedFields:
+          type: array
+          items: { type: string }
+        claimId: { type: string }
+        periodIndex: { type: integer }
+        bindings: { type: object, additionalProperties: { type: string } }
+        detail: { type: string }
+        values: { type: object, additionalProperties: { type: string } }
+    ReviewItem:
+      type: object
+      required: [documentId, uploadId, kind, state, reasons, openedAt]
+      properties:
+        documentId: { type: string }
+        uploadId: { type: string }
+        kind: { type: string, enum: [document-review, confirm-format] }
+        state: { type: string, enum: [pending, decided, expired] }
+        reasons:
+          type: array
+          items: { type: string }
+        badge: { type: string }
+        formatRef: { type: string }
+        openedAt: { type: string, format: date-time }
+        decidedAt: { type: string, format: date-time }
+        reopened: { type: boolean, description: 'A processed document sent back to review (POST /reviews/{documentId}/reopen); its decision applies at once.' }
+        decision: { $ref: '#/components/schemas/ReviewDecision' }
+    FieldOverride:
+      type: object
+      required: [fieldPath, newValue, rationale]
+      properties:
+        fieldPath: { type: string, description: 'Lineage path, e.g. policyPeriods[0].claims[1].medical.paid' }
+        newValue: { description: Any JSON value. }
+        rationale: { type: string, minLength: 1 }
+    ReviewDecisionRequest:
+      type: object
+      required: [action]
+      properties:
+        action: { type: string, enum: [accept, override, reject] }
+        overrides:
+          type: array
+          items: { $ref: '#/components/schemas/FieldOverride' }
+        promoteToFormat: { type: boolean, default: false }
+        rationale: { type: string }
+    ReviewDecision:
+      type: object
+      required: [documentId, action, overrides, promoteToFormat, user, role, at]
+      properties:
+        documentId: { type: string }
+        action: { type: string }
+        overrides:
+          type: array
+          items: { $ref: '#/components/schemas/FieldOverride' }
+        promoteToFormat: { type: boolean }
+        rationale: { type: string }
+        user: { type: string }
+        role: { type: string }
+        at: { type: string, format: date-time }
+    FormatSummary:
+      type: object
+      required: [formatId, version, carrierName, fileKind, createdBy, createdAt, status]
+      properties:
+        formatId: { type: string }
+        version: { type: integer }
+        carrierName: { type: string }
+        fileKind: { type: string, enum: [pdf, spreadsheet] }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        status: { type: string, enum: [shadow, active, retired] }
+        supersedes: { type: string }
+        verificationGate: { type: string, enum: [pdf-totals, spreadsheet-totals, spreadsheet-rules] }
+    QuotePayload:
+      type: object
+      required: [documentId, periods, claims]
+      properties:
+        documentId: { type: string }
+        carrierName: { type: string }
+        insuredName: { type: string }
+        valuationDate: { type: string, format: date }
+        periods:
+          type: array
+          items: { $ref: '#/components/schemas/QuotePeriod' }
+        claims:
+          type: array
+          items: { type: object, additionalProperties: true, description: Canonical Claim. }
+    QuotePeriod:
+      type: object
+      required: [claimCount, openCount, indemnity, medical, expense, total]
+      properties:
+        policyNumber: { type: string }
+        effectiveDate: { type: string, format: date }
+        expirationDate: { type: string, format: date }
+        claimCount: { type: integer }
+        openCount: { type: integer }
+        indemnity: { $ref: '#/components/schemas/MoneySums' }
+        medical: { $ref: '#/components/schemas/MoneySums' }
+        expense: { $ref: '#/components/schemas/MoneySums' }
+        total: { $ref: '#/components/schemas/MoneySums' }
+    MoneySums:
+      type: object
+      required: [paid, reserve, incurred]
+      properties:
+        paid: { type: number }
+        reserve: { type: number }
+        incurred: { type: number }
+    FeatureSnapshot:
+      type: object
+      description: Canonical feature snapshot (src/LossRun.Analytics; twin src/web/packages/metrics). Money in dollars, ratios 0–1 with 6 decimals, days with 1 decimal.
+      properties:
+        catalogVersion: { type: string }
+        view: { type: string, enum: [adjusted, reported] }
+        quoteId: { type: string, nullable: true }
+        valuationDate: { type: string, format: date, nullable: true }
+        scenario: { $ref: '#/components/schemas/Scenario' }
+        inputsHash: { type: string, description: SHA-256 of the canonical input JSON. }
+        claims:
+          type: object
+          properties:
+            input: { type: integer }
+            nonWcExcluded: { type: integer }
+            scenarioExcluded: { type: integer }
+            included: { type: integer }
+        metrics:
+          type: array
+          items: { $ref: '#/components/schemas/MetricValue' }
+        perPeriod:
+          type: array
+          items: { type: object, additionalProperties: true }
+        perClaimFlags:
+          type: array
+          items:
+            type: object
+            properties:
+              claimId: { type: string }
+              flags: { type: array, items: { type: string, enum: [nonWc, excluded, ct, postTermination, large, litigated, nonCA, open] } }
+    MetricValue:
+      type: object
+      properties:
+        name: { type: string }
+        unit: { type: string, enum: [count, money, ratio, rate, days] }
+        value: { type: number, nullable: true }
+        notMeasurable: { type: string, description: 'Present only when value is null: the missing input ("no payroll in the submission context") or "no contributing claims".' }
+        breakdown:
+          type: array
+          items:
+            type: object
+            properties:
+              key: { type: string }
+              value: { type: number, nullable: true }
+        contributors:
+          description: '"all" (every included claim) or the contributing claim ids.'
+          oneOf:
+            - { type: string, enum: [all] }
+            - { type: array, items: { type: string } }
+        overrides: { type: array, items: { type: string }, description: Overrides on contributing claims that changed one of the metric's inputs. }
+    Scenario:
+      type: object
+      nullable: true
+      description: What-if parameters (catalog.yaml scenario); null on a baseline snapshot.
+      properties:
+        excludeClaimIds: { type: array, items: { type: string } }
+        includeNonCA: { type: boolean, default: true }
+        includeCT: { type: boolean, default: true }
+        excludeCatastrophicAbove: { type: number, nullable: true, description: Dollars. }
+        trendFactorBpsByYear: { type: object, additionalProperties: { type: integer }, description: 'Policy year → basis points (10500 = ×1.05).' }
+        reserveFactorBps: { type: integer, description: '+1000 = reserves +10 %.' }
+        capPerClaim: { type: number, nullable: true, description: Dollars; paid first, then reserves. }
+    WhatIfRequest:
+      type: object
+      properties:
+        view: { type: string, enum: [adjusted, reported], default: adjusted }
+        scenario: { $ref: '#/components/schemas/Scenario' }
+        context:
+          type: object
+          description: Exposures the documents do not carry (dollars).
+          properties:
+            payrollByYear: { type: object, additionalProperties: { type: number } }
+            fteByYear: { type: object, additionalProperties: { type: number } }
+            lastDayWorked: { type: string, format: date }
+            valuationDate: { type: string, format: date }
+    WhatIfResponse:
+      type: object
+      properties:
+        quoteId: { type: string }
+        view: { type: string }
+        scenarioHash: { type: string }
+        baseline: { $ref: '#/components/schemas/FeatureSnapshot' }
+        scenario: { $ref: '#/components/schemas/FeatureSnapshot' }
+        deltas:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              unit: { type: string }
+              baseline: { type: number, nullable: true }
+              scenario: { type: number, nullable: true }
+              delta: { type: number, nullable: true }
+    QuoteClaims:
+      type: object
+      properties:
+        catalogVersion: { type: string }
+        view: { type: string }
+        input:
+          type: object
+          description: 'Engine input: context, claims (amounts in integer cents), overrides.'
+          additionalProperties: true
+        perClaimFlags: { type: array, items: { type: object, additionalProperties: true } }
+    QuotePayloadV2:
+      type: object
+      properties:
+        payloadVersion: { type: string, enum: ['2'] }
+        quoteId: { type: string }
+        catalogVersion: { type: string }
+        valuationDate: { type: string, format: date, nullable: true }
+        generatedUtc: { type: string, format: date-time }
+        documents: { type: array, items: { type: object, additionalProperties: true } }
+        features:
+          type: object
+          properties:
+            adjusted: { $ref: '#/components/schemas/FeatureSnapshot' }
+            reported: { $ref: '#/components/schemas/FeatureSnapshot' }
+        periods: { type: array, items: { type: object, additionalProperties: true } }
+        claims: { type: array, items: { type: object, additionalProperties: true }, description: Canonical claims with id, policyNumber and flags. }
+        lineage:
+          type: object
+          properties:
+            documents: { type: integer }
+            pendingReview: { type: integer }
+            reviewRate: { type: number }
+            valuationDates: { type: array, items: { type: string } }
+            formatVersions: { type: array, items: { type: string } }
+            extractors: { type: object, additionalProperties: { type: integer } }
+            overrides: { type: array, items: { type: object, additionalProperties: true } }
+    WebhookEnvelope:
+      type: object
+      required: [event, uploadId, occurredAt, status, documents, awaitingReview, costUsd]
+      properties:
+        event: { type: string, enum: [upload.completed] }
+        uploadId: { type: string }
+        occurredAt: { type: string, format: date-time }
+        status: { type: string }
+        documents: { type: integer }
+        awaitingReview: { type: integer }
+        costUsd: { type: number }
+    MeView:
+      type: object
+      required: [userId, role, canReview]
+      properties:
+        userId: { type: string }
+        role: { type: string, enum: [Applicant, Underwriter, UWManager, Admin] }
+        canReview: { type: boolean }
+    QuoteSummary:
+      type: object
+      required: [quoteId, documents, claims, pendingReview]
+      properties:
+        quoteId: { type: string }
+        documents: { type: integer }
+        claims: { type: integer }
+        insuredName: { type: string, nullable: true }
+        valuationDate: { type: string, format: date, nullable: true }
+        pendingReview: { type: integer }
+        updatedAt: { type: string, format: date-time, nullable: true }
+        displayName: { type: string, nullable: true, description: 'Set by PATCH /quotes/{quoteId}; show it in place of the id.' }
+        retiredAt: { type: string, format: date-time, nullable: true }
+    QuoteLabel:
+      type: object
+      required: [quoteId, updatedAt, updatedBy]
+      properties:
+        quoteId: { type: string }
+        displayName: { type: string, nullable: true }
+        retiredAt: { type: string, format: date-time, nullable: true }
+        retiredBy: { type: string, nullable: true }
+        updatedAt: { type: string, format: date-time }
+        updatedBy: { type: string }
+    QuoteLabelRequest:
+      type: object
+      required: [rationale]
+      properties:
+        rationale: { type: string, description: Why (audited). }
+        displayName: { type: string, nullable: true, maxLength: 256, description: Omit to keep; empty string clears it. }
+        retired: { type: boolean, nullable: true, description: true retires, false restores, omit to keep. }
+    PeriodExposure:
+      type: object
+      required: [effectiveDate, amount]
+      properties:
+        effectiveDate: { type: string, format: date, description: Policy period effective date; exposures sum by its year. }
+        amount: { type: number, minimum: 0, description: Payroll in dollars, or an FTE count. }
+        policyNumber: { type: string, nullable: true }
+    QuoteContext:
+      type: object
+      required: [quoteId]
+      properties:
+        quoteId: { type: string }
+        payrollByPeriod: { type: array, items: { $ref: '#/components/schemas/PeriodExposure' }, nullable: true }
+        fteByPeriod: { type: array, items: { $ref: '#/components/schemas/PeriodExposure' }, nullable: true }
+        lastDayWorked: { type: string, format: date, nullable: true, description: Account-level; a claim's own lastDayWorked (when the carrier prints it) wins. }
+        updatedAt: { type: string, format: date-time, nullable: true, readOnly: true }
+        updatedBy: { type: string, nullable: true, readOnly: true }
+    AuditTrailEntry:
+      type: object
+      required: [at, user, role, action]
+      properties:
+        id: { type: integer, nullable: true }
+        at: { type: string, format: date-time }
+        user: { type: string }
+        role: { type: string }
+        action: { type: string }
+        uploadId: { type: string, nullable: true }
+        documentId: { type: string, nullable: true }
+        revision: { type: integer, nullable: true }
+        fieldPath: { type: string, nullable: true }
+        oldValue: { type: string, nullable: true }
+        newValue: { type: string, nullable: true }
+        rationale: { type: string, nullable: true }
+        ledgerTransactionId: { type: integer, nullable: true }
+        committedAt: { type: string, format: date-time, nullable: true }
+        committedBy: { type: string, nullable: true }
+    AuditTrailView:
+      type: object
+      required: [entries, protection]
+      properties:
+        entries: { type: array, items: { $ref: '#/components/schemas/AuditTrailEntry' } }
+        protection: { type: string, enum: [ledger, append-only-blob] }
+        lastDigestAt: { type: string, format: date-time, nullable: true }
+    CostLine:
+      type: object
+      required: [service, meter, quantity, unit, unitPrice, costUsd]
+      properties:
+        service: { type: string }
+        meter: { type: string }
+        quantity: { type: number }
+        unit: { type: string }
+        unitPrice: { type: number }
+        costUsd: { type: number }
+        priceSource: { type: string, nullable: true }
+    CostByPath:
+      type: object
+      required: [path, documents, totalUsd, meanUsd, modelCalls]
+      properties:
+        path: { type: string }
+        documents: { type: integer }
+        totalUsd: { type: number }
+        meanUsd: { type: number }
+        modelCalls: { type: integer }
+    CostByCarrier:
+      type: object
+      required: [carrier, learnUsd, replayDocs, replayMeanUsd, replaySavingsUsd]
+      properties:
+        carrier: { type: string }
+        learnUsd: { type: number }
+        replayDocs: { type: integer }
+        replayMeanUsd: { type: number }
+        replaySavingsUsd: { type: number }
+        breakEvenDoc: { type: integer, nullable: true }
+    DocumentCostLine:
+      type: object
+      required: [documentId, path, costUsd, pages, modelCalls, computedAt, lines]
+      properties:
+        documentId: { type: string }
+        carrier: { type: string, nullable: true }
+        path: { type: string }
+        costUsd: { type: number }
+        pages: { type: integer }
+        modelCalls: { type: integer }
+        computedAt: { type: string, format: date-time }
+        lines: { type: array, items: { $ref: '#/components/schemas/CostLine' } }
+    CostReconciliation:
+      type: object
+      required: [meteredUsd, billedUsd, ratio, exportDate]
+      properties:
+        meteredUsd: { type: number }
+        billedUsd: { type: number }
+        ratio: { type: number }
+        exportDate: { type: string, format: date, description: Last day of the reconciled period. }
+        from: { type: string, format: date, nullable: true, description: First day of the reconciled period. }
+        platformBilledUsd: { type: number, nullable: true, description: 'Standing platform costs billed in the period (orchestration, compute, database, storage, search): not per document.' }
+        scope: { type: string, nullable: true, description: What the ratio covers and how gaps are explained (docs/evaluation/results/…-cost-reconciliation). }
+    CostSummary:
+      type: object
+      required: [pocToDateUsd, documentsProcessed, avgCostPerDocumentUsd, zeroModelCallShare, byPath, byCarrier, documents]
+      properties:
+        pocToDateUsd: { type: number }
+        documentsProcessed: { type: integer }
+        avgCostPerDocumentUsd: { type: number }
+        zeroModelCallShare: { type: number }
+        byPath: { type: array, items: { $ref: '#/components/schemas/CostByPath' } }
+        byCarrier: { type: array, items: { $ref: '#/components/schemas/CostByCarrier' } }
+        documents: { type: array, items: { $ref: '#/components/schemas/DocumentCostLine' } }
+        reconciliation: { allOf: [{ $ref: '#/components/schemas/CostReconciliation' }], nullable: true }
+    FlagPushRequest:
+      type: object
+      properties:
+        flags: { type: array, items: { type: string }, nullable: true, description: Push only these flags; all when omitted. }
+        rationale: { type: string, nullable: true }
+    FlagPushResult:
+      type: object
+      required: [quoteId, claims, flags, delivery, at]
+      properties:
+        quoteId: { type: string }
+        claims: { type: integer }
+        flags: { type: object, additionalProperties: { type: integer } }
+        delivery: { type: string }
+        at: { type: string, format: date-time }
+    FollowUpRequest:
+      type: object
+      required: [assignee, action]
+      properties:
+        assignee: { type: string }
+        action: { type: string }
+        note: { type: string, nullable: true }
+        claimIds: { type: array, items: { type: string }, nullable: true }
+        due: { type: string, format: date, nullable: true }
+    FollowUp:
+      type: object
+      required: [id, quoteId, assignee, action, claimIds, createdBy, createdAt]
+      properties:
+        id: { type: string }
+        quoteId: { type: string }
+        assignee: { type: string }
+        action: { type: string }
+        note: { type: string, nullable: true }
+        claimIds: { type: array, items: { type: string } }
+        due: { type: string, format: date, nullable: true }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+    ChatTurnRequest:
+      type: object
+      required: [scope, question]
+      properties:
+        scope: { type: string, enum: [org, quote, workspace] }
+        question: { type: string, maxLength: 2000 }
+        quoteId: { type: string, nullable: true, description: Required when scope is quote. }
+        workspaceId: { type: string, nullable: true, description: Required when scope is workspace. }
+        conversationId: { type: string, nullable: true, description: Continue a conversation (same user and scope, else 409). }
+    ChatCitation:
+      type: object
+      required: [ref, kind, label]
+      properties:
+        ref: { type: string, description: 'Id used inline in the text: S# (page chunk), C# (claim row), M# (metric).' }
+        kind: { type: string, enum: [page, claim, metric] }
+        label: { type: string }
+        documentId: { type: string, nullable: true }
+        page: { type: integer, nullable: true }
+        sheet: { type: string, nullable: true }
+        fieldPath: { type: string, nullable: true }
+        claimId: { type: string, nullable: true }
+        metric: { type: string, nullable: true }
+        fileName: { type: string, nullable: true }
+        quoteId: { type: string, nullable: true }
+    ChatToolCall:
+      type: object
+      required: [tool, arguments, results, ms, dropped]
+      properties:
+        tool: { type: string, enum: [search_documents, query_claims, compute_metric] }
+        arguments: { type: string, description: JSON the model passed; the scope is never among them. }
+        results: { type: integer }
+        ms: { type: integer, format: int64 }
+        dropped: { type: integer, description: Results removed by the post-filter scope check. }
+        note: { type: string, nullable: true }
+    ChatTurnUsage:
+      type: object
+      required: [modelCalls, inputTokens, cachedInputTokens, outputTokens, embeddings, searchQueries, costUsd, firstTokenMs, totalMs, lines]
+      properties:
+        modelCalls: { type: integer }
+        inputTokens: { type: integer, format: int64 }
+        cachedInputTokens: { type: integer, format: int64 }
+        outputTokens: { type: integer, format: int64 }
+        embeddings: { type: integer }
+        searchQueries: { type: integer }
+        costUsd: { type: number }
+        firstTokenMs: { type: integer, format: int64 }
+        totalMs: { type: integer, format: int64 }
+        lines: { type: array, items: { $ref: '#/components/schemas/CostLine' } }
+    ChatTurnResult:
+      type: object
+      required: [turnId, conversationId, userId, role, scope, question, text, notFound, citations, toolTrace, usage, at]
+      properties:
+        turnId: { type: string }
+        conversationId: { type: string }
+        userId: { type: string }
+        role: { type: string }
+        scope: { type: string, enum: [org, quote, workspace] }
+        quoteId: { type: string, nullable: true }
+        workspaceId: { type: string, nullable: true }
+        question: { type: string }
+        text: { type: string, description: 'Answer with inline refs ([S1], [C2], [M1]).' }
+        notFound: { type: boolean }
+        citations: { type: array, items: { $ref: '#/components/schemas/ChatCitation' } }
+        toolTrace: { type: array, items: { $ref: '#/components/schemas/ChatToolCall' } }
+        usage: { $ref: '#/components/schemas/ChatTurnUsage' }
+        at: { type: string, format: date-time }
+        invalidCitations: { type: array, items: { type: string }, nullable: true, description: Refs the model wrote that no tool returned this turn (dropped). }
+        capNote: { type: string, nullable: true, description: 'Set when a per-turn cap (6 tool calls, 12 document chunks) stopped a tool.' }
+    ChatConversation:
+      type: object
+      required: [conversationId, turns]
+      properties:
+        conversationId: { type: string }
+        turns: { type: array, items: { $ref: '#/components/schemas/ChatTurnResult' } }
+    WorkspaceRequest:
+      type: object
+      properties:
+        name: { type: string, nullable: true, maxLength: 200 }
+    ChatWorkspace:
+      type: object
+      required: [workspaceId, ownerUserId, createdAt, expiresAt]
+      properties:
+        workspaceId: { type: string }
+        ownerUserId: { type: string }
+        name: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        deletedAt: { type: string, format: date-time, nullable: true }
+    ReopenRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string }
+    OverrideRequest:
+      type: object
+      required: [overrides, rationale]
+      properties:
+        overrides: { type: array, items: { $ref: '#/components/schemas/FieldOverride' } }
+        rationale: { type: string }
+    OverrideResult:
+      type: object
+      required: [documentId, revision, changed, hardFailures, attempts, at]
+      properties:
+        documentId: { type: string }
+        revision: { type: integer }
+        changed: { type: integer }
+        hardFailures: { type: integer }
+        attempts: { type: integer, description: 1 unless a concurrent decision took the revision first. }
+        at: { type: string, format: date-time }
+    AnnotationRequest:
+      type: object
+      required: [text]
+      properties:
+        text: { type: string, maxLength: 4000 }
+        claimIds: { type: array, items: { type: string }, nullable: true }
+        category: { type: string, nullable: true }
+    Annotation:
+      type: object
+      required: [id, quoteId, text, claimIds, createdBy, createdAt, outboxId]
+      properties:
+        id: { type: string }
+        quoteId: { type: string }
+        text: { type: string }
+        claimIds: { type: array, items: { type: string } }
+        category: { type: string, nullable: true }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        outboxId: { type: string, description: The Service Bus MessageId and the Idempotency-Key the quote system receives. }
+    OutboxEntry:
+      type: object
+      required: [id, channel, kind, payload, createdAt, createdBy, publishAttempts]
+      properties:
+        id: { type: string }
+        channel: { type: string, enum: [command, event] }
+        kind: { type: string, enum: [quote.flags, quote.annotation, quote.followup, quote.memo-link, quote.payload, upload.completed, review.decided, format.learned] }
+        quoteId: { type: string, nullable: true }
+        subject: { type: string, nullable: true }
+        payload: { type: object }
+        createdAt: { type: string, format: date-time }
+        createdBy: { type: string }
+        publishedAt: { type: string, format: date-time, nullable: true }
+        publishAttempts: { type: integer }
+        lastError: { type: string, nullable: true }
+        deliveredAt: { type: string, format: date-time, nullable: true }
+        deliveryStatus: { type: string, enum: [delivered, replayed, rejected], nullable: true }
+        delivery: { type: object, nullable: true, description: The quote system's status and body. }

@@ -1,0 +1,28 @@
+# Organisation sandbox — copy to sandbox.tfvars, fill the two placeholders, never commit secrets.
+# Everything else is the same code and modules as the POC; what changes is quota, region and ownership.
+location    = "eastus2"            # the organisation's primary region
+name_prefix = "lossrun"
+environment = "sandbox"
+owner       = "<team or owner tag>"
+
+model_deployments = {
+  "gpt-5.2"                = { model_name = "gpt-5.2",                model_version = "2025-12-11", capacity = 300 }  # learn model, Data Zone
+  "gpt-5.4-mini"           = { model_name = "gpt-5.4-mini",           model_version = "2026-03-17", capacity = 300 }  # delta, classification, chat
+  "text-embedding-3-large" = { model_name = "text-embedding-3-large", model_version = "1",          capacity = 100 }
+}
+deploy_gpt52    = true             # set false if the quota request for gpt-5.2 is still pending; learn falls back to gpt-5.4-mini (ADR 0004)
+learn_model     = "gpt-5.2"
+delta_model     = "gpt-5.4-mini"
+chat_model      = "gpt-5.4-mini"
+embedding_model = "text-embedding-3-large"
+
+sql_location       = "eastus2"     # same region as the app (ADR 0003 explains the POC's cross-region exception)
+sql_use_free_limit = false
+sql_admin_login    = "<Entra admin group or user>"
+
+search_enabled  = true
+search_sku      = "basic"          # standard before the historical backfill
+search_location = "eastus2"
+
+cu_inline_max_pages = 0            # GA async API only in the organisation (no preview inline path)
+demo_mode           = false

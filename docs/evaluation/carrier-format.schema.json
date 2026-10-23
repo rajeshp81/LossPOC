@@ -1,0 +1,213 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lossrun-poc/schemas/carrier-format.schema.json",
+  "title": "CarrierFormat",
+  "description": "Versioned, immutable carrier format spec replayed deterministically by LossRun.Formats (brief 05). Design: docs/architecture/carrier-format-memory.md KQ2 (CarrierFormat record), KQ1 (two-tier fingerprint), KQ4 (routing), KQ7 (drift/versioning). Published once as formats/{formatId}/{version}.json; a change is a new version. Per-field success counters live in the mutable sidecar formats/{formatId}/stats.json, not here.",
+  "specVersion": "carrier-format-0.2.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["specSchema", "formatId", "version", "carrierName", "fileKind", "createdBy", "createdAt", "fingerprint", "tableLocator", "columnMap", "periods"],
+  "properties": {
+    "specSchema": { "enum": ["carrier-format-0.1.0", "carrier-format-0.2.0"], "description": "0.2.0 adds `learning`; 0.1.0 specs remain valid." },
+    "formatId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$", "description": "Stable id of the format family (carrier + layout)." },
+    "version": { "type": "integer", "minimum": 1 },
+    "carrierName": { "type": "string" },
+    "fileKind": { "enum": ["pdf", "spreadsheet"] },
+    "createdBy": { "type": "string", "pattern": "^(hand|learn:.+|delta:.+)$", "description": "hand, learn:{model}@{modelVersion} or delta:{model}@{modelVersion}." },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "reviewedBy": { "type": ["string", "null"] },
+    "description": { "type": ["string", "null"] },
+    "supersedes": { "type": ["string", "null"], "description": "formatId@version this one replaces." },
+    "status": { "enum": ["shadow", "active", null], "description": "Status at publication (null = active). Live status is in the stats sidecar (lifecycle per version): shadow → active after 3 clean replays or underwriter approval; drift/delta versions inherit (06 review, Answers 4)." },
+    "learning": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "description": "How a learned spec was produced (brief 06); null for hand-written specs.",
+      "required": ["stage", "model", "promptVersion", "iterations", "sourceDocumentId"],
+      "properties": {
+        "stage": { "enum": ["learn", "delta"] },
+        "model": { "type": "string", "description": "Deployment name (configuration)." },
+        "modelVersion": { "type": ["string", "null"] },
+        "promptVersion": { "type": "string" },
+        "iterations": { "type": "integer", "minimum": 1 },
+        "inputTokens": { "type": "integer", "minimum": 0 },
+        "cachedInputTokens": { "type": "integer", "minimum": 0 },
+        "outputTokens": { "type": "integer", "minimum": 0 },
+        "pageImage": { "type": "boolean" },
+        "sourceDocumentId": { "type": "string" },
+        "verification": { "type": "string" },
+        "verificationGate": { "enum": ["pdf-totals", "spreadsheet-totals", "spreadsheet-rules", null], "description": "Gate that admitted the spec (ADR 0007 as amended in the 06 review)." },
+        "learnedFrom": { "type": ["string", "null"], "pattern": "^(native|spreadsheet|scan|scan-[0-9]+)$", "description": "Rendering of the exemplar the version was learned from (08b Answers 5): native, spreadsheet, scan-<dpi rounded to 50> or scan (resolution unknown). Low-resolution scans (< 280 dpi) are never learned from." }
+      }
+    },
+    "fingerprint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["identityKey", "headerKey"],
+      "properties": {
+        "identityKey": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+        "headerKey": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+        "identityText": { "type": "string" },
+        "headerText": { "type": "string" },
+        "embedding": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["model", "threshold"],
+          "properties": {
+            "model": { "type": "string", "description": "Embedding deployment the centroid was built with (configuration value)." },
+            "threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+            "textNormalization": { "type": "string" }
+          }
+        }
+      }
+    },
+    "tableLocator": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sheet": { "type": ["string", "null"] },
+        "headerMatchMin": { "type": "number", "minimum": 0, "maximum": 1 },
+        "blockAnchor": { "type": ["string", "null"], "description": "Regex over paragraphs opening a policy-period block (groups policyNumber, effectiveDate, expirationDate)." },
+        "rowKinds": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "regex"],
+            "properties": {
+              "kind": { "enum": ["subtotal", "grandTotal", "skip"] },
+              "regex": { "type": "string" },
+              "countsRegex": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "lineFallback": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "deskew": { "type": "boolean" },
+            "lineTolerance": { "type": "number", "exclusiveMinimum": 0 },
+            "minHeaderMatch": { "type": "number", "minimum": 0, "maximum": 1 },
+            "assignment": { "enum": ["headerLeftEdge"] }
+          }
+        }
+      }
+    },
+    "columnMap": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source", "target", "normalizer"],
+        "properties": {
+          "source": { "type": "string", "description": "Printed header (composed form for stacked headers)." },
+          "target": { "type": "string", "pattern": "^(claim|period)\\.[A-Za-z.]+$" },
+          "normalizer": { "$ref": "#/$defs/Normalizer" },
+          "nullWhen": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "ignoredHeaders": { "type": "array", "items": { "type": "string" } },
+    "periods": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source"],
+      "properties": {
+        "source": { "enum": ["blockAnchor", "column"] },
+        "column": { "type": ["string", "null"] },
+        "lookup": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["sheet", "keyHeader"],
+          "properties": {
+            "sheet": { "type": "string" },
+            "keyHeader": { "type": "string" },
+            "rangeHeader": { "type": ["string", "null"] },
+            "rangeRegex": { "type": ["string", "null"] },
+            "effectiveHeader": { "type": ["string", "null"], "description": "Summary column holding the period effective date, when it is not printed as a range in one cell." },
+            "expirationHeader": { "type": ["string", "null"], "description": "Summary column holding the period expiration date (with effectiveHeader)." },
+            "subtotals": { "type": "object", "additionalProperties": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "documentFields": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target", "locator"],
+        "properties": {
+          "target": { "type": "string", "pattern": "^document\\.[A-Za-z.]+$" },
+          "locator": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type"],
+            "properties": {
+              "type": { "enum": ["paragraphRole", "regex", "regexPresent", "cell", "labelRight", "const"] },
+              "role": { "type": ["string", "null"] },
+              "pattern": { "type": ["string", "null"] },
+              "sheet": { "type": ["string", "null"] },
+              "a1": { "type": ["string", "null"] },
+              "label": { "type": ["string", "null"] },
+              "value": {}
+            }
+          },
+          "normalizer": { "$ref": "#/$defs/Normalizer" },
+          "reason": { "type": ["string", "null"], "description": "Required in review for const locators: why the value is declared rather than read." }
+        }
+      }
+    },
+    "derivedRules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target", "sum"],
+        "properties": {
+          "target": { "type": "string" },
+          "sum": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+          "when": { "enum": ["absent"] },
+          "appliesTo": { "type": "array", "items": { "enum": ["claim", "totals"] } }
+        }
+      }
+    },
+    "periodBoundaries": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "expirationInclusive": { "type": "boolean" } }
+    },
+    "validation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "expectedApplicable": { "type": "array", "items": { "type": "string", "pattern": "^R-\\d{2}$" } },
+        "softOverrides": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["ruleId", "reason"],
+            "properties": { "ruleId": { "type": "string", "pattern": "^R-\\d{2}$" }, "reason": { "type": "string" } }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "Normalizer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "enum": ["text", "date", "currency", "integer", "enum", "claimNumber", "code", "boolean"] },
+        "glossaryField": { "type": ["string", "null"] },
+        "pattern": { "type": ["string", "null"] },
+        "format": { "type": ["string", "null"] },
+        "codeSystem": { "type": ["string", "null"] }
+      }
+    }
+  }
+}
