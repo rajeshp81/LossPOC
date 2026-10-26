@@ -1,7 +1,8 @@
 # No keys or connection secrets here: everything is identity-based.
 
 output "learn_model" {
-  value = var.learn_model
+  description = "The deployment the learn path uses (the delta model while deploy_gpt52 gates the configured learn model off)."
+  value       = local.effective_learn_model
 }
 
 output "delta_model" {
@@ -70,7 +71,7 @@ output "function_app_hostname" {
 }
 
 output "search_endpoint" {
-  value = var.search_enabled ? "https://${azurerm_search_service.poc[0].name}.search.windows.net" : null
+  value = local.search_on ? "https://${azurerm_search_service.poc[0].name}.search.windows.net" : null
 }
 
 output "static_web_app_name" {

@@ -17,6 +17,7 @@ const CLASS_WORDS: Record<string, string> = {
   LossRun: "Loss run",
   Payroll: "Payroll report",
   Correspondence: "Letter",
+  LossAnalysis: "Loss analysis report",
   Other: "Other document",
 };
 

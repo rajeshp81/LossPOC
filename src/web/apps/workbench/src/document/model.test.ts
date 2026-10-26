@@ -26,7 +26,20 @@ describe("ledger ↔ lineage model", () => {
     expect(f.rules.map((r) => r.ruleId)).toContain("R-01");
     const derived = factsFor(doc, "policyPeriods[0].claims[0].indemnity.incurred", new Map());
     expect(derived.derivedFrom).toEqual(["Indemnity paid", "Indemnity reserve"]);
+    expect(f.repair).toBeNull();
+    expect(f.part).toBeNull();
     expect(regionsFor(doc, 1, new Set()).some((r) => r.id.endsWith("indemnity.incurred"))).toBe(false);
+  });
+
+  it("a repaired scanned name shows the printed text and the repair (brief 31 Answers 1)", () => {
+    const repaired: DocumentResult = structuredClone(doc);
+    repaired.document.insuredName = "Iota Staffing (synthetic)";
+    repaired.document.lineage = { ...repaired.document.lineage, insuredName: { documentId: "d", page: 1, sourceText: "lota Staffing (synthetic)", extractor: "replay", repair: "ocrRepair: l→I", part: 1 } };
+    const f = factsFor(repaired, "insuredName", new Map());
+    expect(f.value).toBe("Iota Staffing (synthetic)");
+    expect(f.sourceText).toBe("lota Staffing (synthetic)");
+    expect(f.repair).toBe("OCR read the capital I as l");
+    expect(f.part).toBe(2);
   });
 
   it("row trace steps through the printed values in column order", () => {
@@ -49,13 +62,31 @@ describe("ledger ↔ lineage model", () => {
   });
 
   it("as reported reverts each overridden field to its first old value", () => {
+    // The API's shape (brief 24 step 1): one "override" row per field with its fieldPath; "review.override" closes the decision.
     const audit = [
-      { at: "2026-01-02", user: "u", role: "Underwriter", action: "review.override", fieldPath: "policyPeriods[0].subtotals.medical.paid", oldValue: "9200", newValue: "9300" },
-      { at: "2026-01-01", user: "u", role: "Underwriter", action: "review.override", fieldPath: "policyPeriods[0].subtotals.medical.paid", oldValue: "9300", newValue: "9200" },
+      { at: "2026-01-02", user: "u", role: "Underwriter", action: "review.override", fieldPath: null },
+      { at: "2026-01-02", user: "u", role: "Underwriter", action: "override", fieldPath: "policyPeriods[0].subtotals.medical.paid", oldValue: "9200", newValue: "9300" },
+      { at: "2026-01-01", user: "u", role: "Underwriter", action: "override", fieldPath: "policyPeriods[0].subtotals.medical.paid", oldValue: "9300", newValue: "9200" },
     ];
     const reverted = asReported(doc, overridesOf(audit));
     expect(reverted.document.policyPeriods[0].subtotals!.medical!.paid).toBe(9300);
     expect(doc.document.policyPeriods[0].subtotals!.medical!.paid).toBe(9200);
+  });
+
+  it("as reported keeps a digit-only claim number a string (typed by the schema, not by the digits)", () => {
+    const path = "policyPeriods[0].claims[0].claimNumber";
+    const audit = [{ at: "2026-01-01", user: "u", role: "Underwriter", action: "override", fieldPath: path, oldValue: "0012345", newValue: "WC-1" }];
+    const reverted = asReported(doc, overridesOf(audit));
+    expect(reverted.document.policyPeriods[0].claims[0].claimNumber).toBe("0012345");
+  });
+
+  it("reads the override rows the live API writes (committed capture)", () => {
+    const live = JSON.parse(readFileSync(new URL("documents/doc-ebb00898278dd541/audit.json", capture), "utf8"));
+    const rows = Array.isArray(live) ? live : live.entries;
+    const overrides = overridesOf(rows);
+    expect(overrides.size).toBeGreaterThan(0);
+    expect(rows.some((r: { action: string; fieldPath?: string | null }) => r.action === "review.override" && !r.fieldPath)).toBe(true);
+    expect(overridesOf(rows.filter((r: { action: string }) => r.action === "review.override")).size).toBe(0);
   });
 });
 

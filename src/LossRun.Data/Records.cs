@@ -17,8 +17,11 @@ public sealed record Actor(string UserId, string Role, string Source = "system",
 public sealed record FieldChange(string Kind, string FieldPath, string? OldValue, string? NewValue, string Rationale);
 
 /// <summary>A decided review: the document before and after, and every field change between them.</summary>
+/// <param name="QuoteBump">Brief 24 step 3: the quote revision this decision bumps (null when the document has no quote).</param>
+/// <param name="KeepReviewOpen">Brief 30 item 15: a direct override on a document whose confirm-format review is pending applies the values and leaves
+/// that review (the format decision) open; only a decision on the review closes it.</param>
 public sealed record DecisionRecord(string UploadId, DocumentResult Before, DocumentResult After, ReviewDecision Decision, IReadOnlyList<FieldChange> Changes,
-    bool FormatApproved);
+    bool FormatApproved, QuoteRevisionBump? QuoteBump = null, bool KeepReviewOpen = false);
 
 /// <summary>
 /// The system of record behind the pipeline and the API (brief 09): manifests, document results, reviews, usage and
@@ -51,7 +54,10 @@ public interface IRecordStore
     Task OpenReviewAsync(ReviewItem item, CancellationToken cancellationToken = default);
 
     /// <summary>Applies a decided review in one unit: the new revision, overrides, re-derived values, audit events, the closed review item.</summary>
-    Task<ReviewItem> ApplyDecisionAsync(DecisionRecord record, CancellationToken cancellationToken = default);
+    /// <param name="outbox">Rows that commit with the decision (brief 24 step 3: review.decided, quote.revised, quote.payload). Keyed on the decision
+    /// (brief 30 item 6): when its <c>review.decided</c> row is already stored the decision was applied and nothing is written again.</param>
+    /// <returns>Applied; AlreadyApplied (a retry of this decision); Conflict (another decision took the revision: nothing written, brief 30 item 7).</returns>
+    Task<DecisionApplyResult> ApplyDecisionAsync(DecisionRecord record, CancellationToken cancellationToken = default, IReadOnlyList<OutboxMessage>? outbox = null);
 
     Task ExpireReviewAsync(string uploadId, string documentId, DateTimeOffset at, CancellationToken cancellationToken = default);
 
@@ -72,7 +78,11 @@ public interface IRecordStore
     // ------------------------------------------------------------------ transactional outbox (brief 12b)
 
     /// <summary>The audit row and the outbox rows in one transaction (SQL). An empty <see cref="AuditEvent.Action"/> writes the outbox rows alone.</summary>
-    Task AuditWithOutboxAsync(AuditEvent audit, Actor actor, IReadOnlyList<OutboxMessage> outbox, CancellationToken cancellationToken = default);
+    /// <param name="bump">Brief 24 step 3: bump this quote's revision in the same unit and put it into the rows (<see cref="QuoteRevisions.Token"/>).</param>
+    Task AuditWithOutboxAsync(AuditEvent audit, Actor actor, IReadOnlyList<OutboxMessage> outbox, CancellationToken cancellationToken = default, QuoteRevisionBump? bump = null);
+
+    /// <summary>Brief 24 step 3: the quote's current revision (0 before its first upload completes).</summary>
+    Task<int> QuoteRevisionAsync(string quoteId, CancellationToken cancellationToken = default);
 
     Task<OutboxMessage?> GetOutboxAsync(string id, CancellationToken cancellationToken = default);
 
@@ -127,6 +137,15 @@ public interface IRecordStore
 
     Task<QuoteLabel?> GetQuoteLabelAsync(string quoteId, CancellationToken cancellationToken = default);
 
+    /// <summary>Brief 30 item 1: the quote's owner record (dbo.QuoteOwner), null when none was written.</summary>
+    Task<QuoteOwner?> GetQuoteOwnerAsync(string quoteId, CancellationToken cancellationToken = default);
+
+    /// <summary>Writes the owner record when the quote has none and returns the record that holds (the existing one when another upload got there first). Never updates.</summary>
+    Task<QuoteOwner> ClaimQuoteOwnerAsync(QuoteOwner owner, CancellationToken cancellationToken = default);
+
+    /// <summary>Brief 32 item 4: transfers or clears the owner (UWManager/Admin), with a <c>quote.owner</c> audit event (old → new) in the same unit.</summary>
+    Task SetQuoteOwnerAsync(QuoteOwner owner, string rationale, Actor actor, CancellationToken cancellationToken = default);
+
     /// <summary>Saves the label and audits each change (quote.rename / quote.retire / quote.restore) with the rationale.</summary>
     Task SaveQuoteLabelAsync(QuoteLabel label, string rationale, Actor actor, CancellationToken cancellationToken = default);
 
@@ -154,6 +173,9 @@ public interface IRecordStore
     /// <summary>Every upload made into the workspace (12 Answers: expiry purges their files and extraction JSON).</summary>
     Task<IReadOnlyList<string>> UploadsOfWorkspaceAsync(string workspaceId, CancellationToken cancellationToken = default);
 
+    /// <summary>Brief 23 follow-up: the uploads that name a quote, documents or not (a failed upload has none).</summary>
+    Task<IReadOnlyList<string>> UploadsOfQuoteAsync(string quoteId, CancellationToken cancellationToken = default);
+
     Task<ChatWorkspace?> GetWorkspaceAsync(string workspaceId, CancellationToken cancellationToken = default);
 
     /// <summary>Workspaces past their expiry that are not deleted yet (the cleanup timer).</summary>
@@ -164,6 +186,24 @@ public interface IRecordStore
 
     /// <summary>A conversation's turns, oldest first.</summary>
     Task<IReadOnlyList<ChatTurnResult>> ConversationAsync(string conversationId, CancellationToken cancellationToken = default);
+
+    // ---------------------------------------------------------------- engineering escalation (brief 26, ADR 0025)
+
+    Task<Escalation?> GetEscalationAsync(string id, CancellationToken cancellationToken = default);
+
+    /// <summary>Every escalation, most recently seen first (a POC-sized queue; the API filters).</summary>
+    Task<IReadOnlyList<Escalation>> ListEscalationsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Saves the record if the stored version is <paramref name="expectedVersion"/> (0 = it must not exist yet), with its
+    /// audit event and outbox rows in the same unit; the saved version is <c>expectedVersion + 1</c>. False on a conflict
+    /// (the caller re-reads and merges again).
+    /// </summary>
+    Task<bool> SaveEscalationAsync(Escalation escalation, int expectedVersion, AuditEvent audit, Actor actor, IReadOnlyList<OutboxMessage> outbox,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Documents processed since <paramref name="since"/>, as the hourly pattern detector reads them.</summary>
+    Task<IReadOnlyList<EscalationObservation>> EscalationObservationsAsync(DateTimeOffset since, CancellationToken cancellationToken = default);
 }
 
 /// <summary>A document a chat scope can see, with the ids its index chunks carry.</summary>
@@ -217,16 +257,24 @@ public static class ResultCache
 public static class QuoteAudit
 {
     public static string FieldPath(string quoteId) => $"quotes/{quoteId}";
+
+    /// <summary>Brief 32 item 4: how a <c>quote.owner</c> audit row writes "no Applicant owner" (underwriter roles only).</summary>
+    public const string UnderwritersOnly = "underwriter roles only";
 }
 
-public sealed record QuoteDocument(string DocumentId, int Revision);
+/// <param name="ReviewState">Brief 30 item 16: part of the document's identity for the quote's caches — a reopen changes it without a new revision.</param>
+public sealed record QuoteDocument(string DocumentId, int Revision, string? ReviewState = null);
 
 /// <summary>An override as stored (dbo.Override, or the Blob overrides file).</summary>
 public sealed record DocumentHead(string DocumentId, string UploadId, string? QuoteId, string? ReviewState, string? ReviewKind);
 
 public sealed record QuoteResult(DocumentResult Result, IReadOnlyList<StoredOverride> Overrides);
 
-public sealed record StoredOverride(string Id, string DocumentId, string FieldPath, string? OldValue, string? NewValue, string? Rationale, string? UserId, DateTimeOffset AtUtc);
+/// <param name="Role">Brief 24 step 5: the reviewer's role (dbo.Override.Role).</param>
+/// <param name="SupersedesOverrideId">The field's previous override this one replaced (the corrections chain).</param>
+/// <param name="Revision">The document revision the override produced.</param>
+public sealed record StoredOverride(string Id, string DocumentId, string FieldPath, string? OldValue, string? NewValue, string? Rationale, string? UserId, DateTimeOffset AtUtc,
+    string? Role = null, string? SupersedesOverrideId = null, int? Revision = null);
 
 /// <summary>Identity of a cached feature snapshot (dbo.FeatureSnapshot): quote, document revisions, catalog, view, scenario.</summary>
 public sealed record FeatureSnapshotKey(string QuoteId, string RevisionKey, string CatalogVersion, string View, string ScenarioHash);
@@ -238,15 +286,30 @@ public sealed record StoredFeatureSnapshot(FeatureSnapshotKey Key, string Inputs
 /// lineage extractor <c>manual</c>; values the format derived from an overridden field ("a + b") are recomputed; rules
 /// re-run; the revision increments.
 /// </summary>
+/// <summary>Brief 30 items 6–7: what applying a decision did.</summary>
+public enum DecisionApplyResult
+{
+    Applied,
+    AlreadyApplied,
+    Conflict,
+}
+
 public static class DocumentEdits
 {
-    public static (DocumentResult After, IReadOnlyList<FieldChange> Changes) Apply(DocumentResult before, ReviewDecision decision)
+    /// <param name="context">Brief 29 §3: the quote's rule context (R-15, R-25); null keeps them not-applicable.</param>
+    public static (DocumentResult After, IReadOnlyList<FieldChange> Changes) Apply(DocumentResult before, ReviewDecision decision, RuleContext? context = null)
     {
         var node = JsonSerializer.SerializeToNode(before.Document, CanonicalJson.Options)!.AsObject();
         node.Remove("lineage");
         var lineage = new Dictionary<string, LineageRecord>(before.Document.Lineage ?? [], StringComparer.Ordinal);
         var changes = new List<FieldChange>();
-        var overrides = decision.Action == ReviewActions.Override ? decision.Overrides : [];
+        if (decision.Action != ReviewActions.Override && decision.Overrides.Count > 0)
+        {
+            // Brief 24 step 1: never drop corrections silently (the API answers 400 overrides-not-allowed first).
+            throw new ArgumentException($"A {decision.Action} decision carries {decision.Overrides.Count} override(s); overrides belong to an override decision.", nameof(decision));
+        }
+
+        var overrides = decision.Overrides;
         foreach (var change in overrides)
         {
             var old = JsonPath.Get(node, change.FieldPath);
@@ -281,7 +344,7 @@ public static class DocumentEdits
         var after = new DocumentResult
         {
             DocumentId = before.DocumentId, UploadId = before.UploadId, Revision = before.Revision + 1, Document = document,
-            RuleOutcomes = [.. RuleEvaluator.Default.Evaluate(document).Outcomes], Routing = before.Routing, FormatRef = before.FormatRef, Cost = before.Cost,
+            RuleOutcomes = [.. RuleEvaluator.Default.Evaluate(document, context).Outcomes], Routing = before.Routing, FormatRef = before.FormatRef, Cost = before.Cost,
             ReviewState = decision.Action,
         };
         return (after, changes);

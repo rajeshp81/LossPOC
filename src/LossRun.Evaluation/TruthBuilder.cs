@@ -4,7 +4,7 @@ using LossRun.Contracts;
 namespace LossRun.Evaluation;
 
 /// <summary>
-/// <c>lossrun eval truth --archive &lt;truth.csv&gt; --aligned &lt;aligned.csv&gt; --corpus &lt;corpus&gt; [--adjudication adjudication.xlsx]</c>
+/// <c>lossrun eval truth --archive &lt;truth.csv&gt; --aligned &lt;aligned.csv&gt; --corpus &lt;corpus&gt; [--adjudication adjudication.xlsx] [--accept-defaults]</c>
 /// (brief 14). This is the last step before an imported archive can be scored for accuracy. It writes
 /// <c>&lt;corpus&gt;/truth/&lt;id&gt;.json</c> for every document with at least one kept claim.
 /// <para>
@@ -30,23 +30,33 @@ public static class TruthBuilder
     /// <summary>A claim kept in the truth of a document; amounts are scored only when <paramref name="Comparable"/>.</summary>
     public sealed record Kept(string Document, KeyedClaim Claim, bool Comparable);
 
-    public static int Run(string archiveCsv, string alignedCsv, string corpusDir, string? workbook = null)
+    /// <param name="acceptDefaults">
+    /// <c>--accept-defaults</c>: build the truth although archive-only rows were left at their default (dropped). Without it
+    /// such rows refuse the run (exit 3), so a blind truth cannot silently become the extractor's view.
+    /// </param>
+    public static int Run(string archiveCsv, string alignedCsv, string corpusDir, string? workbook = null, bool acceptDefaults = false)
     {
         var archive = Alignment.ReadArchive(File.ReadAllText(archiveCsv));
         var lines = File.ReadAllLines(alignedCsv);
-        List<Kept> kept;
-        if (workbook is null)
+        var rows = workbook is null ? null : AdjudicationWorkbook.Read(workbook);
+        if (rows is not null)
         {
-            kept = FromAlignedCsv(archive, lines, corpusDir);
-        }
-        else
-        {
-            var rows = AdjudicationWorkbook.Read(workbook);
-            kept = FromWorkbook(archive, lines, rows, corpusDir);
             var decided = rows.GroupBy(r => (r.Status, r.Decision, r.Defaulted)).OrderBy(g => g.Key.Status, StringComparer.Ordinal)
                 .Select(g => $"{g.Key.Status} → {g.Key.Decision}{(g.Key.Defaulted ? " (blank, default)" : "")}: {g.Count()}");
             Console.WriteLine($"adjudication: {rows.Count} row(s); {string.Join(" · ", decided)}");
         }
+
+        var defaulted = DefaultedArchiveOnly(lines, rows);
+        Console.WriteLine($"archive-only claims left at the default (dropped from the truth): {defaulted}");
+        if (defaulted > 0 && !acceptDefaults)
+        {
+            Console.Error.WriteLine($"eval truth: refusing — {defaulted} archive claim(s) were not extracted and have no decision, so the truth would drop them " +
+                "and score the extractor against its own view. Decide each row (a Document and archive-correct, or exclude) in " +
+                $"{(workbook is null ? "aligned.csv" : "adjudication.xlsx")}, or pass --accept-defaults to accept the drops (blind-run.md, section 8).");
+            return 3;
+        }
+
+        var kept = rows is null ? FromAlignedCsv(archive, lines, corpusDir) : FromWorkbook(archive, lines, rows, corpusDir);
 
         var written = Records(kept, corpusDir);
         Directory.CreateDirectory(Path.Combine(corpusDir, "truth"));
@@ -193,8 +203,17 @@ public static class TruthBuilder
     private sealed record AlignedRow(string Status, string Key, string Document, bool Comparable);
 
     private static IEnumerable<AlignedRow> Rows(IReadOnlyList<string> lines) =>
-        lines.Skip(1).Where(l => l.Trim().Length > 0).Select(l => l.Split(',', 5)).Where(c => c.Length >= 4)
-            .Select(c => new AlignedRow(c[0], c[1], c[2].Trim(), bool.TryParse(c[3], out var comparable) && comparable));
+        Csv.Parse(string.Join("\n", lines)).Skip(1).Select(r => r.Fields).Where(c => c.Length >= 4)
+            .Select(c => new AlignedRow(c[0].Trim(), c[1], c[2].Trim(), bool.TryParse(c[3].Trim(), out var comparable) && comparable));
+
+    /// <summary>
+    /// Archive claims that a blank decision drops from the truth (brief 30 item 21): an archive-only row left at its default
+    /// (workbook: no decision and no document, so <c>exclude</c>; aligned.csv: no document). Accepting them makes the truth
+    /// the extractor's view of the set, so <c>eval truth</c> refuses them unless <c>--accept-defaults</c> is passed.
+    /// </summary>
+    public static int DefaultedArchiveOnly(IReadOnlyList<string> alignedLines, IReadOnlyList<AdjudicatedRow>? rows) =>
+        rows is null ? Rows(alignedLines).Count(c => c.Status == "archive-only" && c.Document.Length == 0)
+            : rows.Count(r => r.Status == "archive-only" && r.Defaulted && r.Decision == AdjudicationWorkbook.Exclude);
 
     private static Dictionary<string, KeyedClaim> ByKey(IReadOnlyList<KeyedClaim> archive) =>
         archive.GroupBy(Alignment.KeyOf).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);

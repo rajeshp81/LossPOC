@@ -239,6 +239,10 @@ function metric(m: CatalogMetric, rows: Row[], nonWc: AnalyticsClaim[], input: A
     case "claim_count":
       value = rows.length;
       break;
+    case "claim_count_with_financials":
+      contributors = rows.filter((r) => r.claim.reportOnly !== true);
+      value = contributors.length;
+      break;
     case "open_claim_count":
       contributors = rows.filter((r) => r.open);
       value = contributors.length;

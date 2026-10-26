@@ -124,7 +124,7 @@ public class EvaluatorSemanticsTests
         Assert.Empty(result.HardFailures);
         Assert.True(result.PassesHardRules);
         Assert.True(RuleEvaluator.PassesHardRules(result));
-        Assert.Equal("0.4.0", result.CatalogVersion);
+        Assert.Equal("0.12.0", result.CatalogVersion);
     }
 
     [Fact]

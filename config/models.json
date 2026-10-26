@@ -5,6 +5,11 @@
   "deltaModel": "gpt-5.4-mini",
   "deltaModelVersion": "2026-03-17",
   "embeddingModel": "text-embedding-3-large",
+  "modelVersions": {
+    "description": "Brief 35 §7: the deployed model version of every model the learn path may run. When LOSSRUN_LEARN_MODEL (or LOSSRUN_DELTA_MODEL) names a model without its _VERSION variable, the version comes from here, so a learn-model study records the right version. gpt-5.2 is the production recommendation (ADR 0004); learnModel stays gpt-5.4-mini until the brief 35 wake decides by the acceptance table.",
+    "gpt-5.4-mini": "2026-03-17",
+    "gpt-5.2": "2025-12-11"
+  },
   "maxIterations": {
     "pdf": 5,
     "spreadsheet": 5,

@@ -3,7 +3,11 @@ using LossRun.Contracts;
 namespace LossRun.Formats.Replay;
 
 /// <summary>One printed value with its lineage unit.</summary>
-internal sealed record SourceCell(string Text, int Page, List<double>? Polygon, string? Sheet, string? A1, double Confidence);
+internal sealed record SourceCell(string Text, int Page, List<double>? Polygon, string? Sheet, string? A1, double Confidence)
+{
+    /// <summary>Position in a stacked cell (ADR 0018); null for the whole cell.</summary>
+    public int? Part { get; init; }
+}
 
 /// <summary>A row of a claim table: printed values keyed by the normalized header of their column.</summary>
 internal sealed class SourceRow
@@ -23,6 +27,20 @@ internal sealed class SourceRow
 
     /// <summary>The table's column keys (source per column index); null for line-fallback rows.</summary>
     public string?[]? Keys { get; init; }
+
+    /// <summary>Page and top of the row (inches), for ordering rows against loose lines (ADR 0018 records).</summary>
+    public int Page { get; init; }
+    public double Top { get; init; }
+
+    /// <summary>ADR 0018 lines mode: the loose lines printed after this claim row, in reading order.</summary>
+    public List<(string Text, SourceCell Source)> Lines { get; } = [];
+
+    /// <summary>
+    /// Brief 20: each loose line's parts (split at gaps wider than two word heights), aligned with <see cref="Lines"/>. A line
+    /// field that does not match the whole line is tried on each part: "CLM12345      1234567" is printed as two values on one
+    /// line, which CU returns as two paragraphs and the model reads as two lines.
+    /// </summary>
+    public List<IReadOnlyList<SourceCell>> LineParts { get; } = [];
 }
 
 /// <summary>Word geometry helpers over CU polygons (x1,y1,…,x4,y4).</summary>
@@ -70,7 +88,7 @@ internal static class Geometry
             var cy = (wy1 + wy2) / 2;
             if (cx >= minX - pad && cx <= maxX + pad && cy >= minY - pad && cy <= maxY + pad)
             {
-                confidence = Math.Min(confidence, word.Confidence);
+                confidence = Math.Min(confidence, word.Confidence ?? 1.0); // brief 31: unknown is no OCR evidence, not 0
             }
         }
 

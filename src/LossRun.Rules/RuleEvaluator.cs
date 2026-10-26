@@ -158,21 +158,24 @@ public sealed partial class RuleEvaluator(RuleCatalog catalog)
         var items = new List<(JsonObject, string)>();
         switch (over)
         {
-            case "period.claims":
-                var claims = env.Period?["claims"]?.AsArray() ?? [];
+            case "period.claims" or "period.keptRows":
+                // Brief 23 §2: keptRows are rows of another line of business, kept apart from the claims.
+                var key = over == "period.claims" ? "claims" : "keptRows";
+                var claims = env.Period?[key]?.AsArray() ?? [];
                 for (var c = 0; c < claims.Count; c++)
                 {
-                    items.Add((claims[c]!.AsObject(), $"policyPeriods[{env.PeriodIndex}].claims[{c}]"));
+                    items.Add((claims[c]!.AsObject(), $"policyPeriods[{env.PeriodIndex}].{key}[{c}]"));
                 }
 
                 break;
-            case "document.claims":
+            case "document.claims" or "document.keptRows":
+                var documentKey = over == "document.claims" ? "claims" : "keptRows";
                 for (var p = 0; p < periods.Count; p++)
                 {
-                    var pc = periods[p]!["claims"]?.AsArray() ?? [];
+                    var pc = periods[p]![documentKey]?.AsArray() ?? [];
                     for (var c = 0; c < pc.Count; c++)
                     {
-                        items.Add((pc[c]!.AsObject(), $"policyPeriods[{p}].claims[{c}]"));
+                        items.Add((pc[c]!.AsObject(), $"policyPeriods[{p}].{documentKey}[{c}]"));
                     }
                 }
 
@@ -195,6 +198,8 @@ public sealed partial class RuleEvaluator(RuleCatalog catalog)
     {
         "period.claims" => $"policyPeriods[{env.PeriodIndex}].claims[*]",
         "document.claims" => "policyPeriods[*].claims[*]",
+        "period.keptRows" => $"policyPeriods[{env.PeriodIndex}].keptRows[*]",
+        "document.keptRows" => "policyPeriods[*].keptRows[*]",
         "document.policyPeriods" => "policyPeriods[*]",
         _ => over,
     };
@@ -341,7 +346,9 @@ public sealed partial class RuleEvaluator(RuleCatalog catalog)
         }
         else if (left.Kind == right.Kind && left.Kind is ValueKind.String or ValueKind.Bool && c.Op is CmpOp.Eq or CmpOp.Ne)
         {
-            var equal = left.AsText() == right.AsText();
+            var equal = c.Normalize == "text"
+                ? CanonicalComparer.NormalizeText(left.AsText()) == CanonicalComparer.NormalizeText(right.AsText())
+                : left.AsText() == right.AsText();
             result = c.Op == CmpOp.Eq ? equal : !equal;
         }
         else
@@ -440,7 +447,11 @@ public sealed partial class RuleEvaluator(RuleCatalog catalog)
             case SumExpr s:
             {
                 var items = Collection(s.Over, env);
-                env.Touched.Add(WildcardPath(s.Over, env) + "." + ItemRest(Expand(s.ItemPath, env.Vars)));
+                if (items.Count > 0 || !s.Over.EndsWith(".keptRows", StringComparison.Ordinal))
+                {
+                    // Kept rows enter a check only when the document has some (brief 23 §2).
+                    env.Touched.Add(WildcardPath(s.Over, env) + "." + ItemRest(Expand(s.ItemPath, env.Vars)));
+                }
                 if (items.Count == 0)
                 {
                     return Value.Number(0);
@@ -454,7 +465,10 @@ public sealed partial class RuleEvaluator(RuleCatalog catalog)
             case CountExpr c:
             {
                 var items = Collection(c.Over, env);
-                env.Touched.Add(WildcardPath(c.Over, env));
+                if (items.Count > 0 || !c.Over.EndsWith(".keptRows", StringComparison.Ordinal))
+                {
+                    env.Touched.Add(WildcardPath(c.Over, env));
+                }
                 var count = c.Where is null
                     ? items.Count
                     : items.Count(i => Predicate(c.Where, env with { Item = i.Node, ItemPath = i.Path, Touched = [], Failures = [] }) == Tri.True);

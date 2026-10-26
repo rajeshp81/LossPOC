@@ -24,13 +24,21 @@ using Microsoft.Extensions.Hosting;
 // Azure call uses the app's managed identity (DefaultAzureCredential); configuration comes from the Terraform app settings.
 var builder = FunctionsApplication.CreateBuilder(args);
 builder.ConfigureFunctionsWebApplication();
+builder.UseMiddleware<LossRun.Functions.ErrorMiddleware>(); // brief 30 items 27–28
 builder.Services.AddApplicationInsightsTelemetryWorkerService().ConfigureFunctionsApplicationInsights();
 
-builder.Services.AddSingleton(sp => Runtime.Build(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton(sp => Runtime.Build(sp.GetRequiredService<IConfiguration>()) with
+{
+    EscalationTelemetry = new LossRun.Functions.AppInsightsEscalationTelemetry(sp.GetRequiredService<Microsoft.ApplicationInsights.TelemetryClient>()),
+});
 builder.Services.AddSingleton(sp => Runtime.Integration(sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<LossRunRuntime>()));
 builder.Services.AddSingleton(sp => new UploadActivities(sp.GetRequiredService<LossRunRuntime>()));
 builder.Services.AddSingleton(sp => Runtime.Authenticator(sp.GetRequiredService<IConfiguration>()));
-builder.Services.AddSingleton(sp => new ApiOptions(ReviewTimeout: TimeSpan.FromDays(sp.GetRequiredService<IConfiguration>().GetValue("Review:TimeoutDays", 7.0))));
+builder.Services.AddSingleton(sp => new ApiOptions(ReviewTimeout: TimeSpan.FromDays(sp.GetRequiredService<IConfiguration>().GetValue("Review:TimeoutDays", 7.0)),
+    ApplicantMayCreateQuotes: sp.GetRequiredService<IConfiguration>().GetValue("Quotes:ApplicantMayCreate", true), // brief 32 Answers 4; Terraform sets it by environment
+    Retry: RetryConfig.Embedded)); // brief 33: handed to every upload orchestration
+// Brief 33: the Durable worker adds these properties to an activity's failure details (a SqlException's number is not in its message).
+builder.Services.AddSingleton<Microsoft.DurableTask.Worker.IExceptionPropertiesProvider, FailureProperties>();
 builder.Services.AddSingleton(sp => Runtime.Chat(sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<LossRunRuntime>()));
 
 builder.Build().Run();
@@ -63,11 +71,13 @@ internal static class Runtime
         var aiEndpoint = new Uri(config["AzureAI:Endpoint"]!);
         var cuEndpoint = new Uri(config["ContentUnderstanding:Endpoint"]!);
         var inlinePages = config.GetValue("ContentUnderstanding:InlineMaxPages", 0);
-        var cu = new ContentUnderstandingService(cuEndpoint, credential, inlinePages > 0 ? new InlineAnalyzeOptions(cuEndpoint, credential, inlinePages) : null);
+        var cu = new ContentUnderstandingService(cuEndpoint, credential, inlinePages > 0 ? new InlineAnalyzeOptions(cuEndpoint, credential, inlinePages) : null,
+            config.GetValue("ContentUnderstanding:MaxAttempts", IngestionOptions.DefaultCuMaxAttempts)); // brief 33
         var ingestion = new IngestionOptions
         {
             ContentUnderstandingEndpoint = cuEndpoint,
             Passwords = (config["Ingestion:Passwords"] ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries),
+            CuDefaultsHash = config["Cu:DefaultsHash"], // brief 34 A1.2: part of the raw-result reuse key; Terraform sets it from the CU defaults it sends
         };
 
         var embedded = LearnOptions.FromConfiguration();
@@ -93,6 +103,9 @@ internal static class Runtime
             new HmacWebhookSender(webhookUrl, config["Webhook:Secret"], http),
             TimeProvider.System,
             Records: records,
+            // Brief 30 item 22: prices from the deployed config file when present (embedded copy otherwise); deployments priced as their model.
+            Prices: LossRun.Ingestion.Metering.PriceTable.FromFileOrEmbedded(config["Prices:Path"] ?? Path.Combine(AppContext.BaseDirectory, "config", "azure-prices.json"))
+                .WithDeployments(config["Models:DeploymentModels"]),
             ChatIndex: chatIndex,
             Outbox: OutboxRelay(config, records, credential));
     }
@@ -154,15 +167,17 @@ internal static class Runtime
         IChatClient model = openai.GetResponsesClient().AsIChatClientWithStoredOutputDisabled(deployment, false);
 #pragma warning restore OPENAI001, MAAI001
 
-        var search = new AzureSearchChatSearch(new Uri(searchEndpoint), config["Search:Index"] ?? "lossrun-docs", credential, http);
+        var search = new AzureSearchChatSearch(new Uri(searchEndpoint), config["Search:Index"] ?? "lossrun-docs", credential, http,
+            config.GetValue("Chat:ReviewStatusFilter", true)); // brief 31 item 5
         var region = runtime.Ingestion.Region;
         Func<ICostMeter, IEmbeddingService> Embeddings(string stage) => meter =>
             new AzureOpenAiEmbeddingService(aiEndpoint, credential, runtime.Learn.EmbeddingModel!, meter, region, runtime.Ingestion.ModelDeploymentType, http, stage);
         var indexer = new ChatIndexer(runtime.RecordStore, search,
             (uploadId, documentId, ct) => runtime.Store.GetJsonAsync<DocumentGraph>(Containers.Extractions, StorePaths.Document(uploadId, documentId, "graph.json"), ct),
             Embeddings("chat-index"));
+        // Brief 24 step 6: the verbatim history window is a token budget; the turn count is a ceiling.
         var options = new ChatServiceOptions(deployment, config["Models:DeltaVersion"] ?? runtime.Learn.DeltaModelVersion, runtime.Learn.DeploymentType, runtime.Learn.Region,
-            config["Search:Region"] ?? "centralus", ttl);
+            config["Search:Region"] ?? "centralus", ttl, HistoryTurns: config.GetValue("Chat:HistoryTurns", 12), HistoryTokenBudget: config.GetValue("Chat:HistoryTokenBudget", 6000));
         var service = new ChatService(options, model, search, Embeddings("chat-embedding"), runtime.RecordStore, runtime.PriceTable, runtime.Clock);
         return new ChatRuntime(service, new ChatWorkspaces(runtime.RecordStore, indexer, runtime.Clock, ttl, (u, ct) => WorkspacePurge.UploadAsync(runtime.Store, u, ct)), indexer);
     }

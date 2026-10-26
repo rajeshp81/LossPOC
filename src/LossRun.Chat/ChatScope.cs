@@ -41,15 +41,18 @@ public sealed partial record ChatScope
     /// The search filter (OData). Ids are validated against a strict pattern and quotes doubled, so a value can never
     /// close the string literal; org excludes workspace chunks.
     /// </summary>
-    public string ODataFilter() => Kind switch
+    /// <param name="includeRejected">Brief 30 item 8: also rejected and superseded documents (asked for explicitly, labelled in the answer).</param>
+    public string ODataFilter(bool includeRejected = false) => Kind switch
     {
         ChatScopes.Quote => $"scope eq 'quote' and quoteId eq '{Escape(QuoteId!)}'",
         ChatScopes.Workspace => $"scope eq 'workspace' and workspaceId eq '{Escape(WorkspaceId!)}'",
         _ => "scope ne 'workspace'",
-    };
+    } + (includeRejected ? "" : $" and (reviewStatus eq null or (reviewStatus ne '{ChatReviewStatus.Rejected}' and reviewStatus ne '{ChatReviewStatus.Superseded}'))");
 
     /// <summary>The same predicate as <see cref="ODataFilter"/>, evaluated in process on every returned chunk.</summary>
-    public bool Admits(ChatChunk chunk) => Kind switch
+    public bool Admits(ChatChunk chunk) => Admits(chunk, includeRejected: false);
+
+    public bool Admits(ChatChunk chunk, bool includeRejected) => (includeRejected || chunk.ReviewStatus is not (ChatReviewStatus.Rejected or ChatReviewStatus.Superseded)) && Kind switch
     {
         ChatScopes.Quote => chunk.Scope == ChatScopes.Quote && chunk.QuoteId == QuoteId && chunk.WorkspaceId is null,
         ChatScopes.Workspace => chunk.Scope == ChatScopes.Workspace && chunk.WorkspaceId == WorkspaceId,

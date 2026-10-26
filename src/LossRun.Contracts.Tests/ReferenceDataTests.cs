@@ -25,6 +25,52 @@ public class ReferenceDataTests
     }
 
     [Fact]
+    public void Conditional_words_and_ignored_headers_cite_a_known_source()
+    {
+        Assert.All(Glossary.CompositeHeaders.ConditionalComponents.Words.Select(w => w.Source).Concat(Glossary.IgnoredHeaders.Headers.Select(h => h.Source)),
+            source => Assert.True(Glossary.Sources.ContainsKey(source), $"unknown source '{source}'"));
+        Assert.All(Glossary.IgnoredHeaders.Headers, h => Assert.Null(Glossary.ResolveHeader(h.Header)));
+    }
+
+    [Fact]
+    public void Loss_is_indemnity_only_beside_a_separate_medical_column()
+    {
+        // Brief 17 Answers 2: "Loss" is conditional, not a fixed alias.
+        var withMedical = Glossary.ResolveTableHeaders(["Claim Number", "Loss Paid", "Medical Paid", "Expense Paid"]);
+        Assert.Equal("claim.indemnity.paid", withMedical.Matches[1]!.Field);
+        Assert.Empty(withMedical.Ambiguous);
+
+        var withoutMedical = Glossary.ResolveTableHeaders(["Claim Number", "Loss Paid", "Loss Reserve", "Expense Paid"]);
+        Assert.Null(withoutMedical.Matches[1]);
+        Assert.Null(withoutMedical.Matches[2]);
+        Assert.Equal([1, 2], withoutMedical.Ambiguous);
+        Assert.Equal("claim.expense.paid", withoutMedical.Matches[3]!.Field);
+        Assert.Equal("claim.claimNumber", withoutMedical.Matches[0]!.Field);
+    }
+
+    [Theory]
+    [InlineData("Paid CLM + MED + EXP", "claim.total.paid", "indemnity,medical,expense")]
+    [InlineData("Incurred CLM+MED+EXP", "claim.total.incurred", "indemnity,medical,expense")]
+    [InlineData("Total Incurred (Ind+Med)", "claim.total.incurred", "indemnity,medical")]
+    [InlineData("Reserve (Ind & Med)", "claim.total.reserve", "indemnity,medical")]
+    public void A_header_naming_its_components_is_their_total(string header, string field, string components)
+    {
+        // ADR 0018: "Incurred CLM + MED + EXP" resolved to medical incurred before (brief 18, the Travelers manual).
+        var match = Glossary.ResolveHeader(header)!;
+
+        Assert.Equal(field, match.Field);
+        Assert.Equal("component-sum", match.Method);
+        Assert.Equal(components.Split(','), match.Components);
+    }
+
+    [Fact]
+    public void A_plus_sign_without_named_components_is_not_a_component_sum()
+    {
+        Assert.Equal("claim.total.incurred", Glossary.ResolveHeader("Paid + Reserve")!.Field); // an exact alias
+        Assert.NotEqual("component-sum", Glossary.ResolveHeader("Med Paid + Fees")?.Method);
+    }
+
+    [Fact]
     public void Every_canonical_field_has_at_least_one_alias()
     {
         Assert.All(Glossary.Fields, f => Assert.NotEmpty(f.Value.Aliases));

@@ -110,15 +110,16 @@ public sealed class ClaimCommandService(Func<LossRunDbContext> contexts, TimePro
     /// document, the review item, and the optional outbox rows (the decision's notification commits with it). False when another
     /// decision already took this revision. Was 7–8 statements plus a separate snapshot invalidation, each ~45 ms across regions.
     /// </summary>
-    public async Task<bool> ApplyDecisionAsync(DecisionRecord record, Actor actor, CancellationToken cancellationToken = default,
+    public async Task<DecisionApplyResult> ApplyDecisionAsync(DecisionRecord record, Actor actor, CancellationToken cancellationToken = default,
         IReadOnlyList<OutboxMessage>? outbox = null)
     {
         var json = DecisionPayload(record, actor, outbox ?? []);
         await using var db = contexts();
         var strategy = db.Database.CreateExecutionStrategy();
-        return await strategy.ExecuteAsync(async () =>
-            (await db.Database.SqlQuery<int>($"EXEC dbo.ApplyDecision @json = {json}").ToListAsync(cancellationToken).ConfigureAwait(false)).Single() == 1)
+        var value = await strategy.ExecuteAsync(async () =>
+            (await db.Database.SqlQuery<int>($"EXEC dbo.ApplyDecision @json = {json}").ToListAsync(cancellationToken).ConfigureAwait(false)).Single())
             .ConfigureAwait(false);
+        return value switch { 1 => DecisionApplyResult.Applied, 2 => DecisionApplyResult.AlreadyApplied, _ => DecisionApplyResult.Conflict };
     }
 
     /// <summary>The JSON document <c>dbo.ApplyDecision</c> reads (property names are the column names).</summary>
@@ -211,8 +212,12 @@ public sealed class ClaimCommandService(Func<LossRunDbContext> contexts, TimePro
         var payload = new JsonObject
         {
             ["DocumentId"] = documentId, ["NewRevision"] = record.After.Revision, ["ReviewState"] = record.After.ReviewState, ["At"] = at, ["User"] = decision.User,
+            // Brief 30 item 6: the decision's review.decided row; when it is already stored the decision was applied (a retried activity).
+            ["DecisionKey"] = outbox.FirstOrDefault(o => o.Kind == OutboxKinds.ReviewDecided)?.Id,
+            ["KeepReviewOpen"] = record.KeepReviewOpen, // brief 30 item 15
             ["Result"] = JsonNode.Parse(Serialize(record.After)), ["Decision"] = JsonSerializer.SerializeToNode(decision, CanonicalJson.Options),
             ["Overrides"] = overrides, ["Audits"] = audits, ["Claims"] = claims,
+            ["QuoteBump"] = record.QuoteBump is { } bump ? new JsonObject { ["QuoteId"] = bump.QuoteId, ["Cause"] = bump.Cause } : null,
             ["Outcomes"] = JsonSerializer.SerializeToNode(Outcomes(record.After).ToList()),
             ["Outbox"] = new JsonArray([.. outbox.Select(o => (JsonNode)new JsonObject
             {
@@ -270,9 +275,21 @@ public sealed class ClaimCommandService(Func<LossRunDbContext> contexts, TimePro
     /// Transactional outbox (brief 12b): the audit row and the outbox rows commit together or not at all, so a command
     /// is never audited without being queued for delivery, nor delivered without its audit row.
     /// </summary>
-    public Task AuditAsync(AuditEvent audit, Actor actor, IReadOnlyList<OutboxMessage> outbox, CancellationToken cancellationToken = default) =>
-        InTransactionAsync(db =>
+    /// <param name="bump">Brief 24 step 3: bump the quote's revision (dbo.BumpQuoteRevision) in this transaction and write it into the rows.</param>
+    public Task AuditAsync(AuditEvent audit, Actor actor, IReadOnlyList<OutboxMessage> outbox, CancellationToken cancellationToken = default, QuoteRevisionBump? bump = null) =>
+        InTransactionAsync(async db =>
         {
+            if (bump is not null)
+            {
+                var revision = new Microsoft.Data.SqlClient.SqlParameter("@revision", System.Data.SqlDbType.Int) { Direction = System.Data.ParameterDirection.Output };
+                await db.Database.ExecuteSqlRawAsync(
+                    "EXEC dbo.BumpQuoteRevision @quoteId = @q, @at = @at, @cause = @cause, @documentId = @d, @documentRevision = @dr, @revision = @revision OUTPUT",
+                    [new Microsoft.Data.SqlClient.SqlParameter("@q", bump.QuoteId), new Microsoft.Data.SqlClient.SqlParameter("@at", audit.At.UtcDateTime),
+                        new Microsoft.Data.SqlClient.SqlParameter("@cause", bump.Cause), new Microsoft.Data.SqlClient.SqlParameter("@d", (object?)bump.DocumentId ?? DBNull.Value),
+                        new Microsoft.Data.SqlClient.SqlParameter("@dr", (object?)bump.DocumentRevision ?? DBNull.Value), revision], cancellationToken).ConfigureAwait(false);
+                outbox = QuoteRevisions.Apply(outbox, (int)revision.Value);
+            }
+
             if (audit.Action.Length > 0)
             {
                 db.AuditEvents.Add(Audit(actor with { UserId = audit.User, Role = audit.Role }, audit.Action, audit.At.UtcDateTime, audit.UploadId is { Length: > 0 } ? audit.UploadId : null,
@@ -284,8 +301,53 @@ public sealed class ClaimCommandService(Func<LossRunDbContext> contexts, TimePro
                 Id = o.Id, Channel = o.Channel, Kind = o.Kind, QuoteId = o.QuoteId, Subject = o.Subject, PayloadJson = o.PayloadJson, CreatedUtc = o.CreatedAt.UtcDateTime,
                 CreatedBy = o.CreatedBy,
             }));
-            return Task.CompletedTask;
         }, cancellationToken);
+
+    /// <summary>
+    /// Brief 26: inserts or updates dbo.Escalation when the stored version is <paramref name="expectedVersion"/>, with its
+    /// audit row and outbox rows, in one transaction. False when another writer got there first.
+    /// </summary>
+    public async Task<bool> SaveEscalationAsync(EscalationRow next, int expectedVersion, AuditEvent audit, Actor actor, IReadOnlyList<OutboxMessage> outbox,
+        CancellationToken cancellationToken = default)
+    {
+        var saved = false;
+        try
+        {
+            await InTransactionAsync(async db =>
+            {
+                saved = false;
+                var row = await db.Escalations.SingleOrDefaultAsync(e => e.Id == next.Id, cancellationToken).ConfigureAwait(false);
+                if ((row?.Version ?? 0) != expectedVersion)
+                {
+                    return;
+                }
+
+                if (row is null)
+                {
+                    db.Escalations.Add(next);
+                }
+                else
+                {
+                    db.Entry(row).CurrentValues.SetValues(next);
+                }
+
+                db.AuditEvents.Add(Audit(actor with { UserId = audit.User, Role = audit.Role }, audit.Action, audit.At.UtcDateTime, audit.UploadId is { Length: > 0 } ? audit.UploadId : null,
+                    audit.DocumentId, null, null, audit.FieldPath, Json(audit.OldValue), Json(audit.NewValue), audit.Rationale));
+                db.Outbox.AddRange(outbox.Select(o => new OutboxRow
+                {
+                    Id = o.Id, Channel = o.Channel, Kind = o.Kind, QuoteId = o.QuoteId, Subject = o.Subject, PayloadJson = o.PayloadJson, CreatedUtc = o.CreatedAt.UtcDateTime,
+                    CreatedBy = o.CreatedBy,
+                }));
+                saved = true;
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (DbUpdateException)
+        {
+            return false; // a concurrent writer: the same id inserted (primary key) or the version moved (concurrency token); re-read and merge
+        }
+
+        return saved;
+    }
 
     /// <summary>Upserts dbo.QuoteContext and writes the <c>quote.context</c> audit row (old → new JSON) in one transaction.</summary>
     public Task SaveQuoteContextAsync(string quoteId, string contextJson, Actor actor, DateTime at, CancellationToken cancellationToken = default) =>
@@ -330,6 +392,26 @@ public sealed class ClaimCommandService(Func<LossRunDbContext> contexts, TimePro
 
             (row.DisplayName, row.RetiredUtc, row.RetiredBy, row.UpdatedUtc, row.UpdatedBy) =
                 (label.DisplayName, label.RetiredAt?.UtcDateTime, label.RetiredBy, at, label.UpdatedBy);
+        }, cancellationToken);
+
+    /// <summary>
+    /// Brief 32 item 4: upserts dbo.QuoteOwner (system-versioned, so every owner it had stays answerable) and writes the <c>quote.owner</c> audit row,
+    /// in one transaction. Null <see cref="QuoteOwner.ApplicantUserId"/>: underwriter roles only.
+    /// </summary>
+    public Task SetQuoteOwnerAsync(QuoteOwner owner, string rationale, Actor actor, CancellationToken cancellationToken = default) =>
+        InTransactionAsync(async db =>
+        {
+            var row = await db.QuoteOwners.SingleOrDefaultAsync(q => q.QuoteId == owner.QuoteId, cancellationToken).ConfigureAwait(false);
+            var old = row?.ApplicantUserId;
+            if (row is null)
+            {
+                row = new QuoteOwnerRow { QuoteId = owner.QuoteId, CreatedUtc = owner.CreatedAt.UtcDateTime, CreatedBy = owner.CreatedBy };
+                db.QuoteOwners.Add(row);
+            }
+
+            row.ApplicantUserId = owner.ApplicantUserId;
+            db.AuditEvents.Add(Audit(actor, "quote.owner", owner.CreatedAt.UtcDateTime, null, null, fieldPath: QuoteAudit.FieldPath(owner.QuoteId),
+                oldValue: old ?? QuoteAudit.UnderwritersOnly, newValue: owner.ApplicantUserId ?? QuoteAudit.UnderwritersOnly, rationale: rationale));
         }, cancellationToken);
 
     /// <summary>Upserts dbo.Workspace and writes its audit row (workspace.create / workspace.delete) in one transaction.</summary>

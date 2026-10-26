@@ -48,6 +48,15 @@ public static class Strata
     public const string Password = "password-protected";
     public const string Bundle = "bundle";
 
+    // ADR 0018 constructs (brief 19): one stratum per construct rendering.
+    public const string TwoLineRecords = "two-line-records";
+    public const string ClaimPerTable = "claim-per-table";
+    public const string StackedColumns = "stacked-columns";
+    public const string ComponentSum = "component-sum";
+
+    // Brief 22 Answers 1 (corpus v5): the fourth ADR 0018 construct.
+    public const string MeasuresAsRows = "measures-as-rows";
+
     /// <summary>The printed totals disagree with the rows: excluded from the DQ first-pass rate, expected to route to Review.</summary>
     public const string SourceInconsistent = "source-inconsistent";
 

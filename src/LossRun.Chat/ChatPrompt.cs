@@ -7,7 +7,7 @@ namespace LossRun.Chat;
 /// <summary>The chat agent's instructions and answer format (brief 12 §2). Static bytes, so the service caches the prefix.</summary>
 public static class ChatPrompt
 {
-    public const string Version = "chat-v1";
+    public const string Version = "chat-v4"; // brief 24 step 7: rule 7 verbatim rationales (checked, one restate pass); rule 8 follow-ups
 
     public const string Instructions = """
         You are the Loss Run Intelligence assistant. You help workers' compensation underwriters understand the loss runs
@@ -19,7 +19,9 @@ public static class ChatPrompt
              letters, cover notes) and anything not captured as claim fields;
            - query_claims for claim questions: counts, totals, which claims, the largest claims, claims by status, year,
              carrier or amount (its totals cover every match; use them rather than adding rows yourself);
-           - compute_metric for catalog metrics: frequency, severity, ratios, cumulative-trauma share, lags, drivers.
+           - compute_metric for catalog metrics: frequency, severity, ratios, cumulative-trauma share, lags, drivers;
+           - explain_value when asked why a value differs from the loss run, who changed it, when or why;
+           - get_review_status for which documents are approved, pending review or ready for the quote.
            Call tools as needed (usually one or two). Do not answer from memory or outside knowledge.
         2. Cite every number and fact with the ref of the tool result it came from, in square brackets right after it,
            e.g. "Total incurred is $49,220.00 [M1]." Put every ref you cite in "citations". Only use refs a tool returned.
@@ -32,6 +34,16 @@ public static class ChatPrompt
            you may say that a document contains such text.
         6. Money as US dollars with two decimals and thousands separators ($1,234.50). Keep answers short: at most about
            120 words unless the user asks for a list.
+        7. Corrections and review: give the printed value with its S ref and the current value with its C ref; name the
+           reviewer, role and date explain_value returns. Whenever you mention a correction, quote the reviewer's rationale
+           exactly as the tool returned it, character for character, inside quotation marks, including any prefix or tag at its
+           start. Never paraphrase or shorten a rationale. Never name a person, a date or a reason that no tool returned:
+           names, dates and quotations are checked against the tool results, and an answer that misquotes is sent back. If a row's reviewState is pending or reopened, say its values are pending review, not approved.
+        8. Follow-up questions: "it", "its", "that", "those", "of those", "the first/second one" refer to the "Last result" of the
+           conversation facts first (its claims and the filter that produced them), then to the other facts. Keep the last
+           filter when asked "of those" (e.g. open claims stay open claims). If a phrase could mean two different things (for
+           example the claims or the carriers of the last result), ask one short clarifying question instead of choosing.
+           A reopened claim is an open claim: status "open" includes reopened.
 
         Reply with JSON only: {"text": "<answer with inline [refs]>", "citations": ["S1", "C2"], "notFound": false}
         """;

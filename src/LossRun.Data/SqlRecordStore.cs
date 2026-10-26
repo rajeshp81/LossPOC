@@ -120,12 +120,8 @@ public sealed class SqlRecordStore(Func<LossRunDbContext> contexts, ClaimCommand
             }
         }, cancellationToken);
 
-    public async Task<ReviewItem> ApplyDecisionAsync(DecisionRecord record, CancellationToken cancellationToken = default)
-    {
-        await commands.ApplyDecisionAsync(record, new Actor(record.Decision.User, record.Decision.Role, "api"), cancellationToken).ConfigureAwait(false);
-        return (await GetReviewAsync(record.Decision.DocumentId, cancellationToken).ConfigureAwait(false))
-            ?? new ReviewItem { DocumentId = record.Decision.DocumentId, UploadId = record.UploadId, State = "decided", Decision = record.Decision, DecidedAt = record.Decision.At };
-    }
+    public Task<DecisionApplyResult> ApplyDecisionAsync(DecisionRecord record, CancellationToken cancellationToken = default, IReadOnlyList<OutboxMessage>? outbox = null) =>
+        commands.ApplyDecisionAsync(record, new Actor(record.Decision.User, record.Decision.Role, "api"), cancellationToken, outbox); // brief 30 item 7: the proc's answer
 
     public Task ExpireReviewAsync(string uploadId, string documentId, DateTimeOffset at, CancellationToken cancellationToken = default) =>
         commands.ExpireReviewAsync(uploadId, documentId, at, cancellationToken);
@@ -133,13 +129,21 @@ public sealed class SqlRecordStore(Func<LossRunDbContext> contexts, ClaimCommand
     public Task ReopenReviewAsync(ReviewItem item, DocumentResult result, Actor actor, string reason, CancellationToken cancellationToken = default) =>
         commands.ReopenReviewAsync(item, result, actor, reason, cancellationToken);
 
-    public Task<bool> TryApplyDecisionAsync(DecisionRecord record, CancellationToken cancellationToken = default, IReadOnlyList<OutboxMessage>? outbox = null) =>
-        commands.ApplyDecisionAsync(record, new Actor(record.Decision.User, record.Decision.Role, "api"), cancellationToken, outbox);
+    public async Task<bool> TryApplyDecisionAsync(DecisionRecord record, CancellationToken cancellationToken = default, IReadOnlyList<OutboxMessage>? outbox = null) =>
+        await ApplyDecisionAsync(record, cancellationToken, outbox).ConfigureAwait(false) != DecisionApplyResult.Conflict;
 
     public Task AuditAsync(AuditEvent audit, Actor actor, CancellationToken cancellationToken = default) => commands.AuditAsync(audit, actor, cancellationToken);
 
-    public Task AuditWithOutboxAsync(AuditEvent audit, Actor actor, IReadOnlyList<OutboxMessage> outbox, CancellationToken cancellationToken = default) =>
-        commands.AuditAsync(audit, actor, outbox, cancellationToken);
+    public Task AuditWithOutboxAsync(AuditEvent audit, Actor actor, IReadOnlyList<OutboxMessage> outbox, CancellationToken cancellationToken = default,
+        QuoteRevisionBump? bump = null) =>
+        commands.AuditAsync(audit, actor, outbox, cancellationToken, bump);
+
+    public async Task<int> QuoteRevisionAsync(string quoteId, CancellationToken cancellationToken = default)
+    {
+        await using var db = contexts();
+        return (await db.Database.SqlQuery<int>($"SELECT Revision AS Value FROM dbo.QuoteRevision WHERE QuoteId = {quoteId}").ToListAsync(cancellationToken).ConfigureAwait(false))
+            .SingleOrDefault();
+    }
 
     public async Task<OutboxMessage?> GetOutboxAsync(string id, CancellationToken cancellationToken = default)
     {
@@ -215,7 +219,7 @@ public sealed class SqlRecordStore(Func<LossRunDbContext> contexts, ClaimCommand
     public async Task<IReadOnlyList<QuoteDocument>> DocumentsOfQuoteAsync(string quoteId, CancellationToken cancellationToken = default)
     {
         await using var db = contexts();
-        return await db.Documents.AsNoTracking().Where(d => d.QuoteId == quoteId).OrderBy(d => d.Id).Select(d => new QuoteDocument(d.Id, d.Revision))
+        return await db.Documents.AsNoTracking().Where(d => d.QuoteId == quoteId).OrderBy(d => d.Id).Select(d => new QuoteDocument(d.Id, d.Revision, d.ReviewState))
             .ToListAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -250,7 +254,8 @@ public sealed class SqlRecordStore(Func<LossRunDbContext> contexts, ClaimCommand
     }
 
     private static StoredOverride ToStored(OverrideRow o) => new(o.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), o.DocumentId, o.FieldPath, o.OldValue,
-        o.NewValue, o.Rationale, o.UserId, new DateTimeOffset(o.AtUtc, TimeSpan.Zero));
+        o.NewValue, o.Rationale, o.UserId, new DateTimeOffset(o.AtUtc, TimeSpan.Zero), o.Role,
+        o.SupersedesOverrideId?.ToString(System.Globalization.CultureInfo.InvariantCulture), o.DocumentRevision);
 
     public async Task<StoredFeatureSnapshot?> GetFeatureSnapshotAsync(FeatureSnapshotKey key, CancellationToken cancellationToken = default)
     {
@@ -290,6 +295,92 @@ public sealed class SqlRecordStore(Func<LossRunDbContext> contexts, ClaimCommand
         commands.SaveQuoteContextAsync(context.QuoteId, JsonSerializer.Serialize(context with { UpdatedAt = null, UpdatedBy = null }, CanonicalJson.Options), actor,
             (context.UpdatedAt ?? DateTimeOffset.UtcNow).UtcDateTime, cancellationToken);
 
+    // ------------------------------------------------------------------ engineering escalation (brief 26)
+
+    public async Task<Escalation?> GetEscalationAsync(string id, CancellationToken cancellationToken = default)
+    {
+        await using var db = contexts();
+        var row = await db.Escalations.AsNoTracking().SingleOrDefaultAsync(e => e.Id == id, cancellationToken).ConfigureAwait(false);
+        return row is null ? null : ToEscalation(row);
+    }
+
+    public async Task<IReadOnlyList<Escalation>> ListEscalationsAsync(CancellationToken cancellationToken = default)
+    {
+        await using var db = contexts();
+        var rows = await db.Escalations.AsNoTracking().OrderByDescending(e => e.LastSeenUtc).ThenBy(e => e.Id).ToListAsync(cancellationToken).ConfigureAwait(false);
+        return [.. rows.Select(ToEscalation)];
+    }
+
+    public Task<bool> SaveEscalationAsync(Escalation escalation, int expectedVersion, AuditEvent audit, Actor actor, IReadOnlyList<OutboxMessage> outbox,
+        CancellationToken cancellationToken = default) =>
+        commands.SaveEscalationAsync(new EscalationRow
+        {
+            Id = escalation.Id, ReasonCode = escalation.ReasonCode, FormatFingerprint = escalation.FormatFingerprint, FormatRef = escalation.FormatRef, Carrier = escalation.Carrier,
+            DocumentIdsJson = JsonSerializer.Serialize(escalation.DocumentIds), UploadIdsJson = JsonSerializer.Serialize(escalation.UploadIds),
+            FirstSeenUtc = escalation.FirstSeen.UtcDateTime, LastSeenUtc = escalation.LastSeen.UtcDateTime, Count = escalation.Count,
+            TraceSummaryJson = EscalationLedger.TraceJson(escalation.TraceSummary), Status = escalation.Status, ResolutionNote = escalation.ResolutionNote,
+            TuningItemRef = escalation.TuningItemRef, Version = expectedVersion + 1, UpdatedUtc = escalation.UpdatedAt.UtcDateTime, UpdatedBy = escalation.UpdatedBy,
+        }, expectedVersion, audit, actor, outbox, cancellationToken);
+
+    private static Escalation ToEscalation(EscalationRow r) => new()
+    {
+        Id = r.Id, ReasonCode = r.ReasonCode, FormatFingerprint = r.FormatFingerprint, FormatRef = r.FormatRef, Carrier = r.Carrier,
+        DocumentIds = JsonSerializer.Deserialize<List<string>>(r.DocumentIdsJson) ?? [], UploadIds = JsonSerializer.Deserialize<List<string>>(r.UploadIdsJson) ?? [],
+        FirstSeen = new DateTimeOffset(r.FirstSeenUtc, TimeSpan.Zero), LastSeen = new DateTimeOffset(r.LastSeenUtc, TimeSpan.Zero), Count = r.Count,
+        TraceSummary = JsonSerializer.Deserialize<EscalationTrace>(r.TraceSummaryJson, CanonicalJson.Options) ?? new(), Status = r.Status, ResolutionNote = r.ResolutionNote,
+        TuningItemRef = r.TuningItemRef, Version = r.Version, UpdatedAt = new DateTimeOffset(r.UpdatedUtc, TimeSpan.Zero), UpdatedBy = r.UpdatedBy,
+    };
+
+    private sealed class ObservationRow
+    {
+        public string DocumentId { get; set; } = "";
+        public string UploadId { get; set; } = "";
+        public string? Carrier { get; set; }
+        public string? Fingerprint { get; set; }
+        public string? FormatRef { get; set; }
+        public DateTime ProcessedUtc { get; set; }
+        public bool Reviewed { get; set; }
+        public string? FailedRuleIds { get; set; }
+        public int Reopens { get; set; }
+    }
+
+    public async Task<IReadOnlyList<EscalationObservation>> EscalationObservationsAsync(DateTimeOffset since, CancellationToken cancellationToken = default)
+    {
+        await using var db = contexts();
+        var from = since.UtcDateTime;
+        var rows = await db.Database.SqlQuery<ObservationRow>($"""
+            SELECT d.Id AS DocumentId, d.UploadId, d.CarrierName AS Carrier, JSON_VALUE(d.ResultJson, '$.routing.fingerprintKey') AS Fingerprint, d.FormatRef,
+                   d.CreatedUtc AS ProcessedUtc, CAST(CASE WHEN r.Kind = N'document-review' THEN 1 ELSE 0 END AS bit) AS Reviewed,
+                   (SELECT STRING_AGG(x.RuleId, N',') FROM (SELECT DISTINCT o.RuleId FROM dbo.RuleOutcome o
+                        WHERE o.DocumentId = d.Id AND o.DocumentRevision = d.Revision AND o.Status = N'Fail') x) AS FailedRuleIds,
+                   (SELECT COUNT(*) FROM dbo.AuditEvent a WHERE a.DocumentId = d.Id AND a.Action = N'review.reopened') AS Reopens
+            FROM dbo.Document d LEFT JOIN dbo.ReviewItem r ON r.DocumentId = d.Id
+            WHERE d.CreatedUtc >= {from}
+            """).ToListAsync(cancellationToken).ConfigureAwait(false);
+        return [.. rows.Select(r => new EscalationObservation(r.DocumentId, r.UploadId, r.Carrier, r.Fingerprint, r.FormatRef, new DateTimeOffset(r.ProcessedUtc, TimeSpan.Zero),
+            r.Reviewed, r.FailedRuleIds is { Length: > 0 } ids ? ids.Split(',') : [], r.Reopens))];
+    }
+
+    public async Task<QuoteOwner?> GetQuoteOwnerAsync(string quoteId, CancellationToken cancellationToken = default)
+    {
+        await using var db = contexts();
+        var row = await db.QuoteOwners.AsNoTracking().SingleOrDefaultAsync(q => q.QuoteId == quoteId, cancellationToken).ConfigureAwait(false);
+        return row is null ? null : new QuoteOwner(row.QuoteId, row.ApplicantUserId, new DateTimeOffset(DateTime.SpecifyKind(row.CreatedUtc, DateTimeKind.Utc)), row.CreatedBy);
+    }
+
+    public async Task<QuoteOwner> ClaimQuoteOwnerAsync(QuoteOwner owner, CancellationToken cancellationToken = default)
+    {
+        await using (var db = contexts())
+        {
+            // Insert-if-absent under a key-range lock: two first uploads of one quote cannot both win.
+            await db.Database.ExecuteSqlInterpolatedAsync($@"INSERT INTO dbo.QuoteOwner (QuoteId, ApplicantUserId, CreatedUtc, CreatedBy)
+SELECT {owner.QuoteId}, {owner.ApplicantUserId}, {owner.CreatedAt.UtcDateTime}, {owner.CreatedBy}
+WHERE NOT EXISTS (SELECT 1 FROM dbo.QuoteOwner WITH (UPDLOCK, HOLDLOCK) WHERE QuoteId = {owner.QuoteId});", cancellationToken).ConfigureAwait(false);
+        }
+
+        return await GetQuoteOwnerAsync(owner.QuoteId, cancellationToken).ConfigureAwait(false) ?? owner;
+    }
+
     public async Task<QuoteLabel?> GetQuoteLabelAsync(string quoteId, CancellationToken cancellationToken = default)
     {
         await using var db = contexts();
@@ -302,6 +393,9 @@ public sealed class SqlRecordStore(Func<LossRunDbContext> contexts, ClaimCommand
 
     public Task SaveQuoteLabelAsync(QuoteLabel label, string rationale, Actor actor, CancellationToken cancellationToken = default) =>
         commands.SaveQuoteLabelAsync(label, rationale, actor, cancellationToken);
+
+    public Task SetQuoteOwnerAsync(QuoteOwner owner, string rationale, Actor actor, CancellationToken cancellationToken = default) =>
+        commands.SetQuoteOwnerAsync(owner, rationale, actor, cancellationToken);
 
     public async Task<IReadOnlyList<QuoteSummary>> ListQuotesAsync(CancellationToken cancellationToken = default, bool includeRetired = false)
     {
@@ -374,18 +468,19 @@ public sealed class SqlRecordStore(Func<LossRunDbContext> contexts, ClaimCommand
         CancellationToken cancellationToken = default)
     {
         await using var db = contexts();
-        // Parameterized (FromSqlInterpolated); the workspace lives in the upload's submission JSON.
+        // Parameterized (FromSqlInterpolated); the workspace lives in the upload's submission JSON. Brief 24 step 2: a rejected
+        // document is out of every chat scope (its audit trail stays on the document).
         var rows = scope switch
         {
             ChatScopes.Quote => db.ScopedDocuments.FromSqlInterpolated($@"SELECT d.Id, d.UploadId, d.QuoteId, JSON_VALUE(u.SubmissionJson, '$.workspaceId') AS WorkspaceId, d.Revision, ui.FileName
                 FROM dbo.Document AS d JOIN dbo.Upload AS u ON u.Id = d.UploadId LEFT JOIN dbo.UploadItem AS ui ON ui.DocumentId = d.Id
-                WHERE d.QuoteId = {quoteId} AND JSON_VALUE(u.SubmissionJson, '$.workspaceId') IS NULL"),
+                WHERE d.QuoteId = {quoteId} AND JSON_VALUE(u.SubmissionJson, '$.workspaceId') IS NULL AND ISNULL(d.ReviewState, '') <> 'reject'"),
             ChatScopes.Workspace => db.ScopedDocuments.FromSqlInterpolated($@"SELECT d.Id, d.UploadId, d.QuoteId, JSON_VALUE(u.SubmissionJson, '$.workspaceId') AS WorkspaceId, d.Revision, ui.FileName
                 FROM dbo.Document AS d JOIN dbo.Upload AS u ON u.Id = d.UploadId LEFT JOIN dbo.UploadItem AS ui ON ui.DocumentId = d.Id
-                WHERE JSON_VALUE(u.SubmissionJson, '$.workspaceId') = {workspaceId}"),
+                WHERE JSON_VALUE(u.SubmissionJson, '$.workspaceId') = {workspaceId} AND ISNULL(d.ReviewState, '') <> 'reject'"),
             ChatScopes.Org => db.ScopedDocuments.FromSqlRaw(@"SELECT d.Id, d.UploadId, d.QuoteId, CAST(NULL AS nvarchar(64)) AS WorkspaceId, d.Revision, ui.FileName
                 FROM dbo.Document AS d JOIN dbo.Upload AS u ON u.Id = d.UploadId LEFT JOIN dbo.UploadItem AS ui ON ui.DocumentId = d.Id
-                WHERE JSON_VALUE(u.SubmissionJson, '$.workspaceId') IS NULL"),
+                WHERE JSON_VALUE(u.SubmissionJson, '$.workspaceId') IS NULL AND ISNULL(d.ReviewState, '') <> 'reject'"),
             _ => throw new ArgumentException($"Unknown chat scope '{scope}'.", nameof(scope)),
         };
         var list = await rows.AsNoTracking().ToListAsync(cancellationToken).ConfigureAwait(false);
@@ -400,6 +495,12 @@ public sealed class SqlRecordStore(Func<LossRunDbContext> contexts, ClaimCommand
         await using var db = contexts();
         return await db.Database.SqlQuery<string>($"SELECT Id AS Value FROM dbo.Upload WHERE JSON_VALUE(SubmissionJson, '$.workspaceId') = {workspaceId}")
             .ToListAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<string>> UploadsOfQuoteAsync(string quoteId, CancellationToken cancellationToken = default)
+    {
+        await using var db = contexts();
+        return await db.Uploads.Where(u => u.QuoteId == quoteId).Select(u => u.Id).ToListAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<ChatWorkspace?> GetWorkspaceAsync(string workspaceId, CancellationToken cancellationToken = default)
@@ -465,6 +566,8 @@ public static class Manifests
             DocumentId = i.DocumentId, FileName = i.FileName, ParentDocumentId = i.ParentDocumentId, PageRange = i.PageRange, Classification = i.Classification,
             Status = i.Status, Reason = i.Reason, BlobPath = i.BlobPath, RoutingTier = i.RoutingTier, Badge = i.Badge, FormatRef = i.FormatRef, FormatStatus = i.FormatStatus,
             ClaimCount = i.ClaimCount, CostUsd = i.CostUsd, ReviewKind = i.ReviewKind,
+            KeptRows = i.KeptRowsJson is null ? null : JsonSerializer.Deserialize<List<KeptRowItem>>(i.KeptRowsJson, CanonicalJson.Options),
+            UnnormalizedValues = i.UnnormalizedValues,
         })],
         Cost = row.CostJson is null ? null : JsonSerializer.Deserialize<UploadCost>(row.CostJson, CanonicalJson.Options), FirstClaimMs = row.FirstClaimMs,
         CompletedMs = row.CompletedMs,
@@ -502,6 +605,8 @@ public static class Manifests
                 (ordinal, item.FileName, item.ParentDocumentId, item.PageRange, item.Classification, item.Status, Clip(item.Reason), item.BlobPath);
             (target.RoutingTier, target.Badge, target.FormatRef, target.FormatStatus, target.ClaimCount, target.CostUsd, target.ReviewKind) =
                 (item.RoutingTier, item.Badge, item.FormatRef, item.FormatStatus, item.ClaimCount, item.CostUsd, item.ReviewKind);
+            target.KeptRowsJson = item.KeptRows is { Count: > 0 } kept ? JsonSerializer.Serialize(kept, CanonicalJson.Options) : null;
+            target.UnnormalizedValues = item.UnnormalizedValues;
         }
     }
 

@@ -105,6 +105,10 @@ public static class Memo
                 ["valuationDate"] = payload["valuationDate"]?.DeepClone(),
                 ["documents"] = docs.Count,
                 ["claims"] = Value(adjusted, "claim_count"),
+                // Brief 24 Answers 2: the memo is built from the verified-only payload.
+                ["basis"] = payload["featuresView"]?.GetValue<string>() == "verified-only"
+                    ? "Verified values only: documents pending review and values a validation rule still flags are left out."
+                    : null,
             },
             ["kpis"] = kpis,
             ["trend"] = trend,
@@ -127,7 +131,8 @@ public static class Memo
             ["lineage"] = new JsonObject
             {
                 ["documents"] = string.Join(", ", docs.Select(d => $"{d!["documentId"]} r{d["revision"]}")),
-                ["valuationDates"] = string.Join(", ", lineage["valuationDates"]!.AsArray().Select(v => v!.GetValue<string>())),
+                ["valuationDates"] = string.Join(", ", lineage["valuationDates"]!.AsArray().Select(v => v!.GetValue<string>()).Select(v =>
+                    lineage["valuationDatesStatedBySubmitter"] is JsonArray stated && stated.Any(s => s!.GetValue<string>() == v) ? $"{v} (valuation date as stated by the submitter)" : v)),
                 ["catalogVersion"] = payload["catalogVersion"]?.DeepClone(),
                 ["formatVersions"] = string.Join(", ", lineage["formatVersions"]!.AsArray().Select(v => v!.GetValue<string>())),
                 ["extractors"] = string.Join(", ", lineage["extractors"]!.AsObject().Select(kv => $"{kv.Key} {kv.Value}")),
@@ -195,6 +200,10 @@ public static class Memo
         var account = memo["account"]!.AsObject();
         body.Append(Table(["Quote", "Insured", "Carrier(s)", "Valuation date", "Documents", "Claims"],
             [[Text(account["quoteId"]), Text(account["insured"]), Text(account["carriers"]), Text(account["valuationDate"]), Text(account["documents"]), Text(account["claims"])]]));
+        if (account["basis"]?.GetValue<string>() is { } basis)
+        {
+            body.Append(Paragraph(basis, italic: true));
+        }
 
         body.Append(Heading("Key indicators", 26));
         body.Append(Table(["Indicator", "As reported", "As adjusted"],

@@ -63,8 +63,14 @@ public static class AnalyticsJson
             .Name("expensePaidCents").Scaled(c.ExpensePaidCents, 0)
             .Name("expenseReserveCents").Scaled(c.ExpenseReserveCents, 0)
             .Name("recoveryCents").Scaled(c.RecoveryCents, 0)
-            .Name("lastDayWorked").String(c.LastDayWorked)
-            .EndObject();
+            .Name("lastDayWorked").String(c.LastDayWorked);
+        if (c.ReportOnly is not null)
+        {
+            // Brief 22 Answers 4: written only when printed, so snapshots of runs without the flag are unchanged.
+            w.Name("reportOnly").Bool(c.ReportOnly);
+        }
+
+        w.EndObject();
     }
 
     private static void WriteContext(CanonicalWriter w, AnalyticsContext c)
@@ -115,7 +121,8 @@ public static class AnalyticsJson
         Str(e, "dateClosed"), Str(e, "status"), Str(e, "claimType"), Str(e, "natureCode"), Str(e, "causeCode"), Str(e, "bodyPartCode"),
         Str(e, "typeOfLossCode"), Str(e, "description"), Bool(e, "litigation"), Bool(e, "cumulativeTrauma"), Str(e, "jurisdiction"),
         Str(e, "lineOfBusiness"), Long(e, "indemnityPaidCents") ?? 0, Long(e, "indemnityReserveCents") ?? 0, Long(e, "medicalPaidCents") ?? 0,
-        Long(e, "medicalReserveCents") ?? 0, Long(e, "expensePaidCents") ?? 0, Long(e, "expenseReserveCents") ?? 0, Long(e, "recoveryCents"), Str(e, "lastDayWorked"));
+        Long(e, "medicalReserveCents") ?? 0, Long(e, "expensePaidCents") ?? 0, Long(e, "expenseReserveCents") ?? 0, Long(e, "recoveryCents"), Str(e, "lastDayWorked"),
+        Bool(e, "reportOnly"));
 
     // ------------------------------------------------------------------ scenario
 

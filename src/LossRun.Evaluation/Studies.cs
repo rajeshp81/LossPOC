@@ -138,7 +138,7 @@ public static class Studies
                 }
 
                 spend += diCost;
-                var confidence = graph.Words.Count == 0 ? 1 : graph.Words.Average(w => w.Confidence);
+                var confidence = WordConfidence.Mean(graph.Words) ?? 1.0; // brief 31: unknown confidences are left out
                 var signals = new List<string>();
                 if (asRun.Stats.ClaimRows == 0)
                 {
@@ -545,21 +545,35 @@ public static class Studies
 
     // ------------------------------------------------------------------ first-seen (brief 13 §3)
 
-    public sealed record FirstSeenTrial(string Carrier, string Doc, bool Published, bool Delivered, int ModelCalls, decimal CostUsd, int KeyFields, int KeyCorrect, string? Error);
+    /// <param name="Why">For a reviewed trial, what blocked its best attempt (hard rule ids, missing fields, the first issues).</param>
+    public sealed record FirstSeenTrial(string Carrier, string Doc, bool Published, bool Delivered, int ModelCalls, decimal CostUsd, int KeyFields, int KeyCorrect, string? Error,
+        string? Why = null);
 
     /// <summary>
     /// The deck's "native PDF, first-seen template" row has one document per run (the first of each unseen carrier). Here
     /// each of <c>--trials</c> native PDFs per unseen carrier is the first document of its format: a fresh learn (empty
     /// registry, production iteration budget), delivered when the spec publishes and the replay has no hard failure, else
-    /// Review. Delivered key fields are scored against truth exactly as the scorer does.
+    /// Review. Delivered key fields are scored against truth exactly as the scorer does. With <c>--doc &lt;id&gt;</c> (brief 20
+    /// Answers 4) the same document is learned <c>--trials</c> times, each from an empty registry: learn variance on one
+    /// document, reported as a deck-table row.
     /// </summary>
     private static async Task<StudyResult> FirstSeenAsync(StudyContext ctx)
     {
         var trials = ctx.Int("--trials", 5);
         var carriers = ctx.Option("--carriers")?.Split(',') ?? [.. Carriers.All.Select(c => c.Key).Where(c => !Carriers.Seen.Contains(c))];
-        var work = carriers.SelectMany(carrier => ctx.Manifest.Entries.Where(e => e.Carrier == carrier && e.InputType == InputTypes.NativePdf
-                && !e.Strata.Contains(Strata.Password) && ctx.SingleGraph(e) is not null)
-            .OrderBy(e => e.Id, StringComparer.Ordinal).Take(trials).Select(e => (Carrier: carrier, Entry: e))).ToList();
+        var single = ctx.Option("--doc") is { } docId
+            ? ctx.Manifest.Entries.SingleOrDefault(e => e.Id == docId) ?? throw new ArgumentException($"--doc {docId}: not in the corpus manifest")
+            : null;
+        if (single is not null)
+        {
+            carriers = [single.Carrier];
+        }
+
+        var work = single is not null
+            ? Enumerable.Range(0, trials).Select(_ => (Carrier: single.Carrier, Entry: single)).ToList()
+            : carriers.SelectMany(carrier => ctx.Manifest.Entries.Where(e => e.Carrier == carrier && e.InputType == InputTypes.NativePdf
+                    && !e.Strata.Contains(Strata.Password) && ctx.SingleGraph(e) is not null)
+                .OrderBy(e => e.Id, StringComparer.Ordinal).Take(trials).Select(e => (Carrier: carrier, Entry: e))).ToList();
         var results = new System.Collections.Concurrent.ConcurrentBag<(FirstSeenTrial Trial, List<(string, bool)> Key)>();
         await Parallel.ForEachAsync(work, new ParallelOptions { MaxDegreeOfParallelism = ctx.Int("--concurrency", 4) }, async (item, _) =>
         {
@@ -579,25 +593,58 @@ public static class Studies
                 }
             }
 
+            string? why = null;
+            if (!delivered && outcome?.Attempts.Where(a => a.Verification is not null).MinBy(a => a.Verification!.Penalty)?.Verification is { } best)
+            {
+                // Brief 20 Answers 4: a reviewed trial says why, so learn variance points at a failure mode, not at luck.
+                why = string.Join("; ", new[]
+                    {
+                        best.HardFailures.Count > 0 ? "hard " + string.Join(",", best.HardFailures.Select(h => h.RuleId).Distinct()) : null,
+                        best.MissingRequired.Count > 0 ? "missing " + string.Join(",", best.MissingRequired.Take(3)) : null,
+                        best.Issues.Count > 0 ? $"{best.Issues.Count} issue(s): " + System.Text.RegularExpressions.Regex.Replace(best.Issues[0], "'[^']*'", "'…'")[..Math.Min(110, best.Issues[0].Length)] : null,
+                        best.TotalsTie == false ? "totals do not tie" : null,
+                    }.OfType<string>());
+            }
+
             results.Add((new FirstSeenTrial(item.Carrier, item.Entry.Id, outcome?.Published == true, delivered, outcome?.ModelCalls ?? 0, cost, key.Count,
-                key.Count(k => k.Item2), error), key));
+                key.Count(k => k.Item2), error, why), key));
             Console.WriteLine($"  first-seen {item.Entry.Id}: {(delivered ? "delivered" : "review")} · {outcome?.ModelCalls ?? 0} call(s) · ${cost:0.0000}");
         }).ConfigureAwait(false);
 
-        var rows = results.OrderBy(r => r.Trial.Doc, StringComparer.Ordinal).ToList();
+        // A trial that failed for an infrastructure reason (e.g. a 429 throttle) measured nothing about the learn: listed, not counted.
+        var errored = results.Where(r => r.Trial.Error is not null).Select(r => r.Trial).ToList();
+        var rows = results.Where(r => r.Trial.Error is null).OrderBy(r => r.Trial.Doc, StringComparer.Ordinal).ToList();
         var accuracy = Stats.Estimate([.. rows.SelectMany(r => r.Key)], 1000);
         var reviewed = rows.Count(r => !r.Trial.Delivered);
-        var md = new StringBuilder("### First-seen native PDF templates (`docs/poc-plan/closeout/README.md`)\n\n");
-        md.AppendLine(CultureInfo.InvariantCulture, $"{rows.Count} native PDFs of the unseen carriers ({string.Join(", ", carriers)}), each learned from an empty registry as if it were the first document of its format (`{ctx.Options.LearnDeployment}`, prompt `{PromptBuilder.Version}`). Delivered = the spec published and the replay has no hard rule failure; otherwise Review.").AppendLine();
-        md.AppendLine("| Document | Carrier | Path | Model calls | Cost | Key fields correct |");
-        md.AppendLine("|---|---|---|---:|---:|---:|");
+        var md = new StringBuilder(single is null ? "### First-seen native PDF templates (`docs/poc-plan/closeout/README.md`)\n\n" : $"### First-seen learn variance: {single.Id}, {trials} trials\n\n");
+        var intro = single is null
+            ? $"{rows.Count} native PDFs of the unseen carriers ({string.Join(", ", carriers)}), each learned from an empty registry as if it were the first document of its format (`{ctx.Options.LearnDeployment}`, prompt `{PromptBuilder.Version}`). Delivered = the spec published and the replay has no hard rule failure; otherwise Review."
+            : $"{single.Id} learned {rows.Count} times, each from an empty registry as the first document of its format (`{ctx.Options.LearnDeployment}`, prompt `{PromptBuilder.Version}`). Delivered = the spec published and the replay has no hard rule failure; otherwise Review.";
+        md.AppendLine(intro).AppendLine();
+        md.AppendLine("| Document | Carrier | Path | Model calls | Cost | Key fields correct | Why reviewed (best attempt) |");
+        md.AppendLine("|---|---|---|---:|---:|---:|---|");
         foreach (var (t, _) in rows)
         {
-            md.AppendLine(CultureInfo.InvariantCulture, $"| {t.Doc} | {t.Carrier} | {(t.Delivered ? "delivered" : "review")} | {t.ModelCalls} | ${t.CostUsd:0.0000} | {(t.Delivered ? $"{t.KeyCorrect}/{t.KeyFields}" : "—")} |");
+            md.AppendLine(CultureInfo.InvariantCulture, $"| {t.Doc} | {t.Carrier} | {(t.Delivered ? "delivered" : "review")} | {t.ModelCalls} | ${t.CostUsd:0.0000} | {(t.Delivered ? $"{t.KeyCorrect}/{t.KeyFields}" : "—")} | {(t.Delivered ? "" : t.Why?.Replace("|", "/") ?? "")} |");
         }
 
         var decision = $"first-seen native PDF: delivered key-field accuracy {accuracy.Format()}; review rate {reviewed}/{rows.Count}; mean {rows.Average(r => r.Trial.ModelCalls):0.0} model calls, ${rows.Average(r => r.Trial.CostUsd):0.0000} per learn";
         md.AppendLine().AppendLine(CultureInfo.InvariantCulture, $"**Result:** {decision}.");
+        foreach (var e in errored)
+        {
+            md.AppendLine(CultureInfo.InvariantCulture, $"- Not counted: a {e.Doc} trial failed before learning ({e.Error!.Split(':')[0]}).");
+        }
+
+        if (single is not null)
+        {
+            // The deck-table row (brief 20 Answers 4): variance on one document is a finding, reported like a stratum.
+            var reviewRate = Stats.Estimate([.. rows.Select(r => (r.Trial.Doc, !r.Trial.Delivered))], 1000);
+            md.AppendLine().AppendLine("Deck-table row:").AppendLine();
+            md.AppendLine("| Input type | Docs | Delivered key-field accuracy | Review rate | Pre-fill key-field accuracy (reviewed docs) | Learn calls / doc | Commitment |");
+            md.AppendLine("|---|---:|---|---|---|---:|---|");
+            md.AppendLine(CultureInfo.InvariantCulture, $"| first-seen learn, {single.Id} ({rows.Count} trials) | {rows.Count} | {(accuracy.N == 0 ? "— (none delivered)" : accuracy.Format())} | {reviewRate.Format()} | — (study: no pre-fill scored) | {rows.Average(r => r.Trial.ModelCalls):0.000} | measured, not committed (learn variance on one document) |");
+        }
+
         return new StudyResult("first-seen", decision, md.ToString(), rows.Select(r => r.Trial).ToList(), rows.Sum(r => r.Trial.CostUsd));
     }
 

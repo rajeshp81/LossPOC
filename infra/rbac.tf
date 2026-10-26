@@ -16,7 +16,7 @@ locals {
       "Key Vault Secrets User"         = azurerm_key_vault.poc.id
       "Monitoring Metrics Publisher"   = azurerm_application_insights.poc.id
     },
-    var.search_enabled ? {
+    local.search_on ? {
       "Search Index Data Contributor" = azurerm_search_service.poc[0].id
       "Search Service Contributor"    = azurerm_search_service.poc[0].id
     } : {}
@@ -25,9 +25,15 @@ locals {
   assignments = merge(
     { for role, scope in local.common_roles : "func|${role}" => { principal = "func", role = role, scope = scope } },
     { for role, scope in local.common_roles : "user|${role}" => { principal = "user", role = role, scope = scope } },
-    {
-      # Functions host storage (leases, deployment package) needs Owner, not Contributor.
+    # Functions host storage (leases, keys, deployment package) needs Owner, not Contributor. Brief 30 item 50: outside
+    # the POC on the host's three containers only (storage.tf); the app's data access stays Blob Data Contributor above.
+    local.org_posture ? {
+      for c in concat(["deployments"], keys(local.functions_host_containers)) :
+      "func|Storage Blob Data Owner|${c}" => { principal = "func", role = "Storage Blob Data Owner", scope = local.blob_container_ids[c] }
+      } : {
       "func|Storage Blob Data Owner" = { principal = "func", role = "Storage Blob Data Owner", scope = azurerm_storage_account.poc.id }
+    },
+    {
       # Brief 12: the chat-index queue (send from activities, queue trigger) and the CLI's reindex.
       "func|Storage Queue Data Contributor" = { principal = "func", role = "Storage Queue Data Contributor", scope = azurerm_storage_account.poc.id }
       "user|Storage Queue Data Contributor" = { principal = "user", role = "Storage Queue Data Contributor", scope = azurerm_storage_account.poc.id }
@@ -50,5 +56,5 @@ resource "azurerm_role_assignment" "user" {
   scope                = each.value.scope
   role_definition_name = each.value.role
   principal_id         = local.principals.user
-  principal_type       = "User"
+  principal_type       = local.deployer_principal_type
 }

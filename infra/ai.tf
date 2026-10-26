@@ -46,6 +46,15 @@ locals {
     for k, d in var.model_deployments : k => d
     if d.model_name != "gpt-5.2" || var.deploy_gpt52
   }
+
+  # Brief 30 item 10: the learn path falls back to the delta model when the learn model's deployment is listed in
+  # model_deployments but gated off by deploy_gpt52 (ADR 0004). Everything that consumes the learn model (the app
+  # setting, its model version, the CU completion alias, the output) reads these locals, so "learn_model = gpt-5.2,
+  # deploy_gpt52 = false" plans instead of failing the precondition below. A learn_model that names no listed
+  # deployment at all is a typo, not a gate: it still fails the precondition.
+  learn_model_gated             = contains(keys(var.model_deployments), var.learn_model) && !contains(keys(local.model_deployments), var.learn_model)
+  effective_learn_model         = local.learn_model_gated ? var.delta_model : var.learn_model
+  effective_learn_model_version = local.learn_model_gated ? var.delta_model_version : var.learn_model_version
 }
 
 # Brief 12 section 5 / ADR 0013: the chat deployment's content filter. Default harm categories (prompt and completion,
@@ -121,7 +130,7 @@ locals {
   cu_model_deployments = merge(
     { for k, d in local.model_deployments : d.model_name => k if d.cu_default },
     {
-      "prebuilt-analyzer-completion"      = var.learn_model
+      "prebuilt-analyzer-completion"      = local.effective_learn_model
       "prebuilt-analyzer-completion-mini" = var.delta_model
       "prebuilt-analyzer-embedding"       = var.embedding_model
     }
@@ -147,7 +156,7 @@ resource "terraform_data" "cu_defaults" {
 
   lifecycle {
     precondition {
-      condition     = alltrue([for m in [var.learn_model, var.delta_model, var.embedding_model] : contains(keys(local.model_deployments), m)])
+      condition     = alltrue([for m in [local.effective_learn_model, var.delta_model, var.embedding_model] : contains(keys(local.model_deployments), m)])
       error_message = "learn_model, delta_model and embedding_model must each name a deployment that is actually deployed (check deploy_gpt52)."
     }
   }

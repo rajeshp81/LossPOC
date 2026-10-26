@@ -18,6 +18,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Brief 26: escalation thresholds are data (config/escalation.json), embedded like the price table. -->
+    <EmbeddedResource Include="..\..\config\escalation.json" LogicalName="LossRun.Config.escalation.json" Link="Config\escalation.json" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="LossRun.Data.Tests" />
   </ItemGroup>
 

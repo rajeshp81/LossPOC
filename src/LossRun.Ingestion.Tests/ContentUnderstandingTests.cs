@@ -54,7 +54,7 @@ public class ContentUnderstandingTests
         var graph = MapLayout();
 
         Assert.True(graph.Words.Count > 100);
-        Assert.All(graph.Words, w => Assert.InRange(w.Confidence, 0.0, 1.0));
+        Assert.All(graph.Words, w => Assert.InRange(w.Confidence!.Value, 0.0, 1.0));
         Assert.Equal("title", graph.Paragraphs.First(p => p.Text == "Synthetic Mutual Insurance Co.").Role);
         Assert.Contains(graph.Paragraphs, p => p.Role == "pageFooter");
     }
@@ -297,5 +297,128 @@ public class ContentUnderstandingTests
         Assert.True(definition.GetProperty("config").GetProperty("enableSegment").GetBoolean());
         Assert.Equal(["LossRun", "ExperienceModWorksheet", "Payroll", "AcordApplication", "Correspondence", "Other"],
             definition.GetProperty("config").GetProperty("contentCategories").EnumerateObject().Select(p => p.Name));
+    }
+}
+
+/// <summary>Brief 17 (real samples): header composition drops report-title banners and value cells, keeps group headers.</summary>
+public class HeaderCompositionTests
+{
+    private static List<JsonElement> Cells(string json) => [.. JsonDocument.Parse(json).RootElement.EnumerateArray()];
+
+    [Fact]
+    public void A_banner_spanning_the_table_is_not_part_of_each_column_header()
+    {
+        var cells = Cells("""
+            [{"rowIndex":0,"columnIndex":0,"columnSpan":4,"content":"Accident Date Range: 11/01/1999 to 12/23/1999"},
+             {"rowIndex":1,"columnIndex":0,"content":"Claim Number"},{"rowIndex":1,"columnIndex":1,"content":"Date of Loss"},
+             {"rowIndex":1,"columnIndex":2,"content":"Loss Paid"},{"rowIndex":1,"columnIndex":3,"content":"Loss Reserve"}]
+            """);
+        Assert.Equal(["Claim Number", "Date of Loss", "Loss Paid", "Loss Reserve"], CuResultMapper.ComposeHeaderTexts(cells, 4));
+    }
+
+    [Fact]
+    public void A_totals_row_read_as_a_header_row_does_not_leak_its_values_into_the_header()
+    {
+        var cells = Cells("""
+            [{"rowIndex":0,"columnIndex":0,"content":"Paid"},{"rowIndex":0,"columnIndex":1,"content":"Reserve"},{"rowIndex":0,"columnIndex":2,"content":"Incurred"},
+             {"rowIndex":1,"columnIndex":0,"content":"$160,005.37"},{"rowIndex":1,"columnIndex":1,"content":"$0.00"},{"rowIndex":1,"columnIndex":2,"content":"12/31/2021"}]
+            """);
+        Assert.Equal(["Paid", "Reserve", "Incurred"], CuResultMapper.ComposeHeaderTexts(cells, 3));
+    }
+
+    [Fact]
+    public void A_group_header_over_some_columns_stays()
+    {
+        var cells = Cells("""
+            [{"rowIndex":0,"columnIndex":0,"content":"Claim No"},{"rowIndex":0,"columnIndex":1,"columnSpan":2,"content":"Indemnity"},
+             {"rowIndex":0,"columnIndex":3,"columnSpan":2,"content":"Medical"},
+             {"rowIndex":1,"columnIndex":1,"content":"Paid"},{"rowIndex":1,"columnIndex":2,"content":"Reserve"},
+             {"rowIndex":1,"columnIndex":3,"content":"Paid"},{"rowIndex":1,"columnIndex":4,"content":"Reserve"}]
+            """);
+        Assert.Equal(["Claim No", "Indemnity Paid", "Indemnity Reserve", "Medical Paid", "Medical Reserve"], CuResultMapper.ComposeHeaderTexts(cells, 5));
+    }
+
+    [Fact]
+    public void A_form_row_above_the_header_is_dropped_and_logged()
+    {
+        // Shape of okc-ownrisk-wc-selfins (brief 17, P4): a form's "Label:" row merged into the header. Header strings only;
+        // the form's values are placeholders.
+        var cells = Cells("""
+            [{"rowIndex":0,"columnIndex":0,"content":"Client Name:"},{"rowIndex":0,"columnIndex":1,"columnSpan":2,"content":"Example County"},
+             {"rowIndex":0,"columnIndex":3,"columnSpan":2,"content":"Own Risk # 00000"},
+             {"rowIndex":1,"columnIndex":0,"content":"Claimant Name"},{"rowIndex":1,"columnIndex":1,"content":"Court claim #"},
+             {"rowIndex":1,"columnIndex":2,"content":"Date of Injury/death"},{"rowIndex":1,"columnIndex":3,"content":"Medical Paid to date"},
+             {"rowIndex":1,"columnIndex":4,"content":"Indemnity Paid to date"}]
+            """);
+        var repairs = new List<HeaderRepair>();
+
+        var texts = CuResultMapper.ComposeHeaderTexts(cells, 5, CanonicalData.Glossary, repairs);
+
+        Assert.Equal(["Claimant Name", "Court claim #", "Date of Injury/death", "Medical Paid to date", "Indemnity Paid to date"], texts);
+        Assert.Equal(5, repairs.Count);
+        Assert.Equal(new HeaderRepair(0, "Client Name: Claimant Name", "Claimant Name", "form-row-dropped"), repairs[0]);
+        Assert.Equal("claim.medical.paid", CanonicalData.Glossary.ResolveHeader(texts[3])?.Field);
+    }
+
+    [Fact]
+    public void A_header_row_with_a_label_cell_is_kept_when_dropping_it_resolves_nothing_more()
+    {
+        // Shape of axis-cameron-county page 4: the upper header row carries the column labels, one of them ending in ':'.
+        var cells = Cells("""
+            [{"rowIndex":0,"columnIndex":0,"content":"Claimant"},{"rowIndex":0,"columnIndex":1,"content":"Totals:"},{"rowIndex":0,"columnIndex":2,"content":"Status"},
+             {"rowIndex":1,"columnIndex":1,"content":"Expenses Paid"},{"rowIndex":1,"columnIndex":2,"content":""}]
+            """);
+        var repairs = new List<HeaderRepair>();
+
+        var texts = CuResultMapper.ComposeHeaderTexts(cells, 3, CanonicalData.Glossary, repairs);
+
+        Assert.Equal(["Claimant", "Totals: Expenses Paid", "Status"], texts);
+        Assert.Empty(repairs);
+    }
+
+    [Fact]
+    public void A_merged_cell_of_known_headers_is_split_per_column_and_a_group_header_stays()
+    {
+        // Shape of sf-hacp-wc-add1 (brief 17, P4): CU merged three adjacent headers into one cell, one per printed line.
+        var cells = Cells("""
+            [{"rowIndex":0,"columnIndex":0,"content":"Claim Number"},{"rowIndex":0,"columnIndex":1,"columnSpan":3,"content":"Incident Date\nEmployee Name\nState"},
+             {"rowIndex":0,"columnIndex":4,"content":"Injury Type"},{"rowIndex":0,"columnIndex":5,"columnSpan":3,"content":"Claim Cost Breakdown"},
+             {"rowIndex":1,"columnIndex":5,"content":"Paid"},{"rowIndex":1,"columnIndex":6,"content":"Reserves"},{"rowIndex":1,"columnIndex":7,"content":"Incurred"}]
+            """);
+        var repairs = new List<HeaderRepair>();
+
+        var texts = CuResultMapper.ComposeHeaderTexts(cells, 8, CanonicalData.Glossary, repairs);
+
+        Assert.Equal(["Claim Number", "Incident Date", "Employee Name", "State", "Injury Type", "Claim Cost Breakdown Paid", "Claim Cost Breakdown Reserves",
+            "Claim Cost Breakdown Incurred"], texts);
+        Assert.Equal([1, 2, 3], repairs.Select(r => r.Column));
+        Assert.All(repairs, r => Assert.Equal("merged-cell-split", r.Reason));
+    }
+
+    [Theory]
+    [InlineData("Claim Number Claim Type", "claim.claimNumber", "claim.claimType")]
+    [InlineData("Claimant Name\nStatus", "claim.claimantName", "claim.status")]
+    public void A_header_printing_two_fields_stacked_resolves_to_both(string header, string first, string second)
+    {
+        // Shape of collin-county-wc (brief 17, P3): one cell, two printed fields.
+        string[] headers = [header, "Paid", "Outstanding"];
+        var resolution = CanonicalData.Glossary.ResolveTableHeaders(headers);
+
+        var stacked = CuResultMapper.StackedHeaders(headers, resolution, CanonicalData.Glossary);
+
+        Assert.Equal([first, second], stacked[0]);
+        Assert.False(stacked.ContainsKey(1));
+    }
+
+    [Fact]
+    public void A_merged_cell_that_does_not_divide_into_known_headers_is_left_alone()
+    {
+        var cells = Cells("""
+            [{"rowIndex":0,"columnIndex":0,"columnSpan":2,"content":"Claim Number Something Unknown"},{"rowIndex":0,"columnIndex":2,"content":"Status"}]
+            """);
+        var repairs = new List<HeaderRepair>();
+
+        Assert.Equal(["Claim Number Something Unknown", "Claim Number Something Unknown", "Status"], CuResultMapper.ComposeHeaderTexts(cells, 3, CanonicalData.Glossary, repairs));
+        Assert.Empty(repairs);
     }
 }

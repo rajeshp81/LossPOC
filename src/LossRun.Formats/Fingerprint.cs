@@ -6,7 +6,11 @@ using LossRun.Contracts;
 namespace LossRun.Formats;
 
 /// <summary>Deterministic fingerprint of a graph: identity (who printed it) and header tuple (how the table looks).</summary>
-public sealed record GraphFingerprint(string FileKind, string IdentityText, string IdentityKey, string HeaderText, string HeaderKey);
+public sealed record GraphFingerprint(string FileKind, string IdentityText, string IdentityKey, string HeaderText, string HeaderKey)
+{
+    /// <summary>Brief 26: identity and header keys, 12 hex characters each — who printed it and how the table looks, no text.</summary>
+    public string ShortKey => $"fp:{IdentityKey[..Math.Min(12, IdentityKey.Length)]}:{HeaderKey[..Math.Min(12, HeaderKey.Length)]}";
+}
 
 /// <summary>Text normalizations shared by both tiers. Changing them invalidates stored keys/centroids: bump <see cref="Normalization"/>.</summary>
 public static partial class FingerprintText
@@ -104,7 +108,8 @@ public sealed record FingerprintMatch(
     IReadOnlyDictionary<string, double>? IdentityScores = null,
     bool CarrierMismatch = false,
     IReadOnlyDictionary<string, double>? Thresholds = null,
-    string? RecoveredFrom = null)
+    string? RecoveredFrom = null,
+    IReadOnlyList<string>? Ambiguous = null)
 {
     public bool Hit => Format is not null && !Drift && !CarrierMismatch;
 }
@@ -132,8 +137,18 @@ public sealed class FormatFingerprinter(IFormatRegistry registry, IEmbeddingServ
         if (fp.IdentityText.Length > 0 || fp.FileKind == "spreadsheet")
         {
             // With an empty identity (CSV) several carriers may share a header tuple: prefer the one the submission names.
+            // Brief 30 item 11: never pick between formats by version. More than one format left → the embedding tier
+            // (restricted to them) separates them, or the document goes to Review as ambiguous.
             var exacts = index.Where(e => e.IdentityKey == fp.IdentityKey && e.HeaderKey == fp.HeaderKey).ToList();
-            var exact = exacts.Where(e => hint is null || SameCarrier(hint, e.CarrierName)).MaxBy(e => e.Version) ?? exacts.MaxBy(e => e.Version);
+            var named = exacts.Where(e => hint is not null && SameCarrier(hint, e.CarrierName)).ToList();
+            var candidates = named.Count > 0 ? named : exacts;
+            var formats = candidates.Select(e => e.FormatId).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            if (formats.Count > 1)
+            {
+                return await SeparateAsync(graph, runId, fp, index.Where(e => formats.Contains(e.FormatId)).ToList(), formats, hint, cancellationToken).ConfigureAwait(false);
+            }
+
+            var exact = candidates.MaxBy(e => e.Version);
             if (exact is not null)
             {
                 var spec = await registry.GetAsync(exact.FormatId, exact.Version, cancellationToken).ConfigureAwait(false);
@@ -156,8 +171,32 @@ public sealed class FormatFingerprinter(IFormatRegistry registry, IEmbeddingServ
             return new FingerprintMatch(null, "miss", 0, false, fp, 0, new Dictionary<string, double>(), []);
         }
 
+        return await EmbeddingTierAsync(graph, runId, fp, index, hint, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Brief 30 item 11: formats sharing the exact keys, separated by the embedding tier when it can; otherwise ambiguous (→ Review).</summary>
+    private async Task<FingerprintMatch> SeparateAsync(DocumentGraph graph, string runId, GraphFingerprint fp, List<FormatIndexEntry> index, IReadOnlyList<string> formats,
+        string? hint, CancellationToken cancellationToken)
+    {
+        if (embeddings is not null && fp.FileKind != "spreadsheet")
+        {
+            var separated = await EmbeddingTierAsync(graph, runId, fp, index, hint, cancellationToken).ConfigureAwait(false);
+            if (separated.Format is not null)
+            {
+                return separated;
+            }
+
+            return separated with { Tier = "ambiguous", Ambiguous = formats };
+        }
+
+        return new FingerprintMatch(null, "ambiguous", 1.0, false, fp, 0, new Dictionary<string, double>(), [], Ambiguous: formats);
+    }
+
+    private async Task<FingerprintMatch> EmbeddingTierAsync(DocumentGraph graph, string runId, GraphFingerprint fp, List<FormatIndexEntry> index, string? hint,
+        CancellationToken cancellationToken)
+    {
         var text = FingerprintText.ForEmbedding(graph);
-        var embedding = await embeddings.EmbedAsync(text, graph.DocumentId, runId, cancellationToken).ConfigureAwait(false);
+        var embedding = await embeddings!.EmbedAsync(text, graph.DocumentId, runId, cancellationToken).ConfigureAwait(false);
         var similarities = new Dictionary<string, double>();
         var identityScores = new Dictionary<string, double>();
         var thresholds = new Dictionary<string, double>();
@@ -167,7 +206,8 @@ public sealed class FormatFingerprinter(IFormatRegistry registry, IEmbeddingServ
         foreach (var formatId in index.Select(e => e.FormatId).Distinct().Order(StringComparer.Ordinal))
         {
             var centroid = await registry.GetCentroidAsync(formatId, cancellationToken).ConfigureAwait(false);
-            if (centroid is null || centroid.Model != embedding.Model)
+            // Brief 30 item 44: a centroid built from text normalized another way (FingerprintText.Normalization bumped) is stale, like one from another model.
+            if (centroid is null || centroid.Model != embedding.Model || centroid.TextNormalization != FingerprintText.Normalization)
             {
                 continue;
             }
@@ -212,8 +252,15 @@ public sealed class FormatFingerprinter(IFormatRegistry registry, IEmbeddingServ
         return retired.Count == 0 ? index : index.Where(e => !retired.Contains((e.FormatId, e.Version))).ToList();
     }
 
+    /// <summary>
+    /// Two carrier names name one carrier: their cores (<see cref="CarrierNames.Normalize"/>: corporate words dropped, brief 35
+    /// Answers 2) are equal, or close enough for an OCR misread (<see cref="CarrierMatchThreshold"/>).
+    /// </summary>
     public static bool SameCarrier(string a, string b) =>
-        CanonicalComparer.TextSimilarity(CanonicalComparer.NormalizeText(a), CanonicalComparer.NormalizeText(b)) >= CarrierMatchThreshold;
+        CanonicalComparer.TextSimilarity(CarrierNames.Normalize(a), CarrierNames.Normalize(b)) >= CarrierMatchThreshold;
+
+    /// <summary>Brief 35 Answers 2: the name is one of the format's carrier names (its learned name or a name a reviewer added).</summary>
+    public static bool KnowsCarrier(CarrierFormat spec, string name) => spec.KnownCarrierNames.Any(known => SameCarrier(name, known));
 }
 
 public static class Vectors

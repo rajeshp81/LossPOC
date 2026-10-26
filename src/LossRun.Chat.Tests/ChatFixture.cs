@@ -73,6 +73,7 @@ internal sealed class ChatFixture
                 Indemnity = new MoneyTriplet { Paid = incurred, Reserve = 0, Incurred = incurred },
             });
             lineage[$"policyPeriods[0].claims[{i}].claimNumber"] = new LineageRecord { DocumentId = documentId, Page = 1, SourceText = number, Extractor = "replay" };
+            lineage[$"policyPeriods[0].claims[{i}].indemnity.paid"] = new LineageRecord { DocumentId = documentId, Page = 1, SourceText = incurred.ToString("N2", System.Globalization.CultureInfo.InvariantCulture), Extractor = "replay", Confidence = 0.97 };
         }
 
         await Records.SaveResultAsync(new DocumentResult
@@ -99,9 +100,9 @@ internal sealed class ChatFixture
         return (new ChatTools(scope, documents, search ?? Search, new FakeEmbeddings(recorder.Meter), Records, recorder, "turn-test", "centralus"), recorder);
     }
 
-    public ChatService Service(IChatClient model) => new(
-        new ChatServiceOptions("gpt-5.4-mini", "2026-03-17", "DataZoneStandard", "eastus2", "centralus"), model, Search, meter => new FakeEmbeddings(meter), Records,
-        LossRun.Ingestion.Metering.PriceTable.Embedded, Clock);
+    public ChatService Service(IChatClient model, int historyTokenBudget = 6000, int historyTurns = 12) => new(
+        new ChatServiceOptions("gpt-5.4-mini", "2026-03-17", "DataZoneStandard", "eastus2", "centralus", HistoryTurns: historyTurns, HistoryTokenBudget: historyTokenBudget),
+        model, Search, meter => new FakeEmbeddings(meter), Records, LossRun.Ingestion.Metering.PriceTable.Embedded, Clock);
 }
 
 /// <summary>Deterministic 16-dimension "embeddings" (word hashes), metered like the real service.</summary>
@@ -134,7 +135,8 @@ internal sealed class LeakySearch(InMemoryChatSearch inner) : IChatSearch
     public Task DeleteAsync(IReadOnlyList<string> chunkIds, CancellationToken cancellationToken = default) => inner.DeleteAsync(chunkIds, cancellationToken);
     public Task<IReadOnlyList<string>> WorkspaceChunkIdsAsync(string workspaceId, CancellationToken cancellationToken = default) => inner.WorkspaceChunkIdsAsync(workspaceId, cancellationToken);
 
-    public Task<IReadOnlyList<SearchHit>> SearchAsync(ChatScope scope, string text, float[]? vector, int top, CancellationToken cancellationToken = default) =>
+    public Task<IReadOnlyList<SearchHit>> SearchAsync(ChatScope scope, string text, float[]? vector, int top, CancellationToken cancellationToken = default,
+        bool includeRejected = false) =>
         Task.FromResult(InMemoryChatSearch.Rank(inner.Chunks, text, vector, top)); // no filter at all
 }
 
@@ -149,12 +151,20 @@ internal sealed class ScriptedModel(params ScriptedModel.Step[] steps) : IChatCl
     private int _next;
     public List<string> ToolResultsSeen { get; } = [];
 
+    /// <summary>Brief 24 step 6: the system-side messages of each call (the conversation facts block), and the user/assistant history.</summary>
+    public List<string> SystemSeen { get; } = [];
+    public List<int> HistoryMessagesSeen { get; } = [];
+
     public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
-        foreach (var r in messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>())
+        var list = messages.ToList();
+        foreach (var r in list.SelectMany(m => m.Contents).OfType<FunctionResultContent>())
         {
             ToolResultsSeen.Add(JsonSerializer.Serialize(r.Result));
         }
+
+        SystemSeen.AddRange(list.Where(m => m.Role == ChatRole.System).Select(m => m.Text));
+        HistoryMessagesSeen.Add(list.Count(m => m.Role == ChatRole.User || m.Role == ChatRole.Assistant && m.Contents.All(c => c is TextContent)));
 
         var step = steps[Math.Min(_next++, steps.Length - 1)];
         var message = step.Calls is { } calls

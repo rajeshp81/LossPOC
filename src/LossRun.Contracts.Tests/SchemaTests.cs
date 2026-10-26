@@ -18,6 +18,9 @@ public class SchemaTests
         ["MoneyTriplet"] = typeof(MoneyTriplet),
         ["CodedValue"] = typeof(CodedValue),
         ["Totals"] = typeof(Totals),
+        ["RecoveryAmounts"] = typeof(RecoveryAmounts),
+        ["ComponentPresence"] = typeof(ComponentPresence),
+        ["Presence"] = typeof(Presence),
         ["LineageRecord"] = typeof(LineageRecord),
     };
 
@@ -78,7 +81,7 @@ public class SchemaTests
     [Fact]
     public void Versions_agree_across_data_files()
     {
-        Assert.Equal("0.4.0", CanonicalData.SchemaVersion);
+        Assert.Equal("0.10.0", CanonicalData.SchemaVersion);
         Assert.Equal(CanonicalData.SchemaVersion, new LossRunDocument().SchemaVersion);
         Assert.Equal(CanonicalData.SchemaVersion, CanonicalData.Glossary.SchemaVersion);
     }

@@ -9,8 +9,164 @@ namespace LossRun.Ingestion.ContentUnderstanding;
 /// document graph. Polygons keep CU's native unit (inch for PDF, pixel for images) and page numbers refer to the
 /// analyzed file, so lineage resolves against the stored original.
 /// </summary>
-public static class CuResultMapper
+public static partial class CuResultMapper
 {
+    /// <summary>
+    /// A column's header text: its header cells top to bottom (a group header stays: "Claim Cost Breakdown Paid"), except
+    /// (brief 17, real samples) a banner cell spanning (nearly) the whole table -- a report title or date range CU marks as a
+    /// column header ("Accident Date Range: ... Claim Number") -- and a cell holding a value (an amount, a date, a figure: a
+    /// totals row read as a header row, "Paid $160,005.37 Paid"). Both made otherwise known headers unresolvable.
+    /// </summary>
+    public static List<string> ComposeHeaderTexts(IReadOnlyList<JsonElement> headerCells, int columns) => ComposeHeaderTexts(headerCells, columns, null, null);
+
+    /// <summary>
+    /// As <see cref="ComposeHeaderTexts(IReadOnlyList{JsonElement}, int)"/>, plus header repair (brief 18, P4) when a glossary
+    /// is given: (1) a form row CU read into the header ("Client Name: | ... | Own Risk # ..." above the real header row) is
+    /// dropped when it carries a "Label:" cell and another header row follows; (2) a merged cell spanning k columns is split
+    /// into k headers when its text divides into k glossary-resolvable parts (its printed lines, else longest alias first).
+    /// A group header ("Claim Cost Breakdown") does not resolve, so it stays a group. Every changed column is logged in
+    /// <paramref name="repairs"/> with the text composition would have produced.
+    /// </summary>
+    public static List<string> ComposeHeaderTexts(IReadOnlyList<JsonElement> headerCells, int columns, Glossary? glossary, List<HeaderRepair>? repairs)
+    {
+        var cells = headerCells.Select(c => new HeaderCell(c.GetProperty("rowIndex").GetInt32(), c.GetProperty("columnIndex").GetInt32(), Int(c, "columnSpan", 1),
+            (Str(c, "content") ?? "").Trim())).ToList();
+        var plain = Compose(cells, columns);
+        if (glossary is null)
+        {
+            return plain;
+        }
+
+        var rows = cells.Select(c => c.Row).Distinct().Order().ToList();
+        var formRows = rows.Where(r => r != rows[^1] && cells.Any(c => c.Row == r && FormLabel().IsMatch(c.Text))).ToHashSet();
+        var kept = cells.Where(c => !formRows.Contains(c.Row)).ToList();
+        int Resolved(List<string> texts) => texts.Count(t => glossary.ResolveHeader(t) is not null);
+        if (formRows.Count > 0 && Resolved(Compose(kept, columns)) <= Resolved(plain))
+        {
+            // A "Label:" cell in a header row that carries real headers (brief 18 run: a real sample lost five of its
+            // column headers): drop the row only when that makes more headers resolve.
+            formRows.Clear();
+            kept = cells;
+        }
+        var split = new HashSet<int>();
+        var repaired = new List<HeaderCell>();
+        foreach (var cell in kept)
+        {
+            var parts = cell.Span >= 2 && !Banner(cell.Span, columns) ? SplitMerged(cell.Text, cell.Span, glossary) : null;
+            if (parts is null)
+            {
+                repaired.Add(cell);
+                continue;
+            }
+
+            for (var i = 0; i < parts.Count; i++)
+            {
+                repaired.Add(new HeaderCell(cell.Row, cell.Column + i, 1, parts[i]));
+                split.Add(cell.Column + i);
+            }
+        }
+
+        var texts = Compose(repaired, columns);
+        for (var col = 0; col < columns; col++)
+        {
+            if (texts[col] != plain[col])
+            {
+                var dropped = cells.Any(c => formRows.Contains(c.Row) && col >= c.Column && col < c.Column + c.Span);
+                var reason = string.Join("+", new[] { dropped ? "form-row-dropped" : null, split.Contains(col) ? "merged-cell-split" : null }.OfType<string>());
+                repairs?.Add(new HeaderRepair(col, plain[col], texts[col], reason));
+            }
+        }
+
+        return texts;
+    }
+
+    private sealed record HeaderCell(int Row, int Column, int Span, string Text);
+
+    private static bool Banner(int span, int columns) => columns >= 3 && span >= Math.Max(3, columns - 1);
+
+    private static List<string> Compose(List<HeaderCell> cells, int columns)
+    {
+        static bool Value(string text) => text.Any(char.IsDigit) && (text.Contains('$') || ValueCell().IsMatch(text));
+        return Enumerable.Range(0, columns)
+            .Select(col => string.Join(" ", cells
+                .Where(c => col >= c.Column && col < c.Column + c.Span)
+                .Where(c => !Banner(c.Span, columns))
+                .OrderBy(c => c.Row)
+                .Select(c => c.Text)
+                .Where(t => t.Length > 0 && !Value(t))))
+            .ToList();
+    }
+
+    /// <summary>
+    /// ADR 0018 (P3): an unresolved header that divides into exactly two known headers ("Claim Number Claim Type", one cell
+    /// printing two fields stacked) resolves to both, top first. Its column counts as resolved by its first field.
+    /// </summary>
+    /// <remarks>
+    /// Brief 19 follow-up: one header cell, two claim fields. Both parts resolve to claim.* fields by alias or composite with
+    /// confidence ≥ 0.8 ("Policy Term" and "Total Recoveries" are not stacked cells), and the table has one header row (two
+    /// header rows composed — "Claimant(s): Total Incurred:" — are a two-line record, not a stacked cell).
+    /// </remarks>
+    public static Dictionary<int, List<string>> StackedHeaders(IReadOnlyList<string> headerTexts, TableHeaderResolution resolution, Glossary glossary, int headerRows = 1)
+    {
+        var stacked = new Dictionary<int, List<string>>();
+        if (headerRows > 1)
+        {
+            return stacked;
+        }
+
+        for (var i = 0; i < headerTexts.Count; i++)
+        {
+            if (resolution.Matches[i] is null && !resolution.Ambiguous.Contains(i) && headerTexts[i].Trim().Length > 0
+                && SplitMerged(headerTexts[i], 2, glossary) is { } parts
+                && parts.Select(glossary.ResolveHeader).All(m => m is { Method: "alias" or "composite", Confidence: >= 0.8 } && m.Field.StartsWith("claim.", StringComparison.Ordinal)))
+            {
+                stacked[i] = [.. parts.Select(p => glossary.ResolveHeader(p)!.Field)];
+            }
+        }
+
+        return stacked;
+    }
+
+    /// <summary>Splits a merged header into exactly <paramref name="count"/> resolvable parts, or returns null.</summary>
+    private static List<string>? SplitMerged(string text, int count, Glossary glossary)
+    {
+        bool Resolves(string part) => glossary.ResolveHeader(part) is { Method: not "learned" };
+        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (lines.Length == count && lines.All(Resolves))
+        {
+            return [.. lines];
+        }
+
+        var tokens = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        List<string>? Split(int start, int remaining)
+        {
+            if (remaining == 0)
+            {
+                return start == tokens.Length ? [] : null;
+            }
+
+            for (var length = tokens.Length - start - (remaining - 1); length >= 1; length--)
+            {
+                var part = string.Join(" ", tokens[start..(start + length)]);
+                if (Resolves(part) && Split(start + length, remaining - 1) is { } rest)
+                {
+                    return [part, .. rest];
+                }
+            }
+
+            return null;
+        }
+
+        return Split(0, count);
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^[\s(]*-?[\d,.]+%?[)\s]*$|\d{1,2}/\d{1,2}/\d{2,4}")]
+    private static partial System.Text.RegularExpressions.Regex ValueCell();
+
+    /// <summary>A form label cell: a short label ending with a colon ("Client Name:").</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"^[A-Za-z][A-Za-z .#/'-]{0,40}:$")]
+    private static partial System.Text.RegularExpressions.Regex FormLabel();
+
     public static DocumentGraph Map(JsonElement operation, string documentId, SourceFile source, string engine, Glossary glossary,
         int? firstPage = null, int? lastPage = null)
     {
@@ -57,7 +213,7 @@ public static class CuResultMapper
                 {
                     Page = number,
                     Text = Str(w, "content") ?? "",
-                    Confidence = Number(w, "confidence") ?? 0,
+                    Confidence = Number(w, "confidence"), // brief 31: absent is unknown, not 0
                     Polygon = polygon,
                     SpanOffset = Span(w).Offset,
                 };
@@ -112,13 +268,10 @@ public static class CuResultMapper
             var columns = table.GetProperty("columnCount").GetInt32();
             var headerCells = cells.Where(c => Str(c, "kind") == "columnHeader").ToList();
             var headerRows = headerCells.Select(c => c.GetProperty("rowIndex").GetInt32()).Distinct().Order().ToList();
-            var headerTexts = Enumerable.Range(0, columns)
-                .Select(col => string.Join(" ", headerCells
-                    .Where(c => col >= c.GetProperty("columnIndex").GetInt32() && col < c.GetProperty("columnIndex").GetInt32() + Int(c, "columnSpan", 1))
-                    .OrderBy(c => c.GetProperty("rowIndex").GetInt32())
-                    .Select(c => (Str(c, "content") ?? "").Trim())
-                    .Where(t => t.Length > 0)))
-                .ToList();
+            var repairs = new List<HeaderRepair>();
+            var headerTexts = ComposeHeaderTexts(headerCells, columns, glossary, repairs);
+            var resolution = glossary.ResolveTableHeaders(headerTexts);
+            var stacked = StackedHeaders(headerTexts, resolution, glossary, headerRows.Count);
 
             graph.Tables.Add(new GraphTable
             {
@@ -128,7 +281,10 @@ public static class CuResultMapper
                 ColumnCount = columns,
                 HeaderRows = headerRows,
                 HeaderTexts = headerTexts,
-                HeaderFields = [.. headerTexts.Select(t => glossary.ResolveHeader(t)?.Field)],
+                HeaderFields = [.. resolution.Matches.Select((m, i) => m?.Field ?? (stacked.TryGetValue(i, out var fields) ? fields[0] : null))],
+                StackedHeaders = stacked.Count == 0 ? null : stacked,
+                HeaderRepairs = repairs.Count == 0 ? null : repairs,
+                AmbiguousHeaders = resolution.Ambiguous.Count == 0 ? null : [.. resolution.Ambiguous],
                 Polygon = polygon,
             });
 
@@ -162,6 +318,10 @@ public static class CuResultMapper
 
         graph.Segments.AddRange(MapSegments(operation).Where(s => InRange(s.StartPage)));
         graph.FingerprintInputs = Fingerprint(graph, firstTableOffset);
+        var evidence = LayoutEvidenceDetector.Detect(graph);
+        graph.LayoutEvidence = evidence.Count == 0 ? null : evidence;
+        var header = LossRun.Contracts.HeaderFields.Detect(graph, glossary);
+        graph.HeaderFields = header.Count == 0 ? null : header;
         return graph;
     }
 

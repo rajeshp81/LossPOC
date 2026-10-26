@@ -58,6 +58,12 @@ public enum DispatchResult
 
     /// <summary>4xx: retrying will not help; the message goes to the dead-letter queue with the reason.</summary>
     Rejected,
+
+    /// <summary>
+    /// Brief 24 step 3: 409 stale-revision, the quote system already holds a newer revision of the quote. Delivered-superseded:
+    /// recorded on the outbox row, completed (not dead-lettered, not retried).
+    /// </summary>
+    Superseded,
 }
 
 /// <summary>
@@ -96,9 +102,11 @@ public sealed class CommandDispatcher(IQuoteSystemEndpoint endpoint, IRecordStor
         }
 
         var replayed = response.Status == 200 && response.Body.Contains("\"replayed\":true", StringComparison.Ordinal);
+        var stale = response.Status == (int)HttpStatusCode.Conflict && response.Body.Contains("\"stale-revision\"", StringComparison.Ordinal);
         var (result, status) = response.Status switch
         {
             >= 200 and < 300 => replayed ? (DispatchResult.Replayed, "replayed") : (DispatchResult.Delivered, "delivered"),
+            _ when stale => (DispatchResult.Superseded, "superseded"),
             _ => (DispatchResult.Rejected, "rejected"),
         };
         await records.RecordOutboxDeliveryAsync(messageId, status, Json(response), clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);

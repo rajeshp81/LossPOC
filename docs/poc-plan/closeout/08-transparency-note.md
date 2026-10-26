@@ -34,10 +34,10 @@
 | First report from a new carrier (native PDF) | 5 of 5 | 100.0 % |
 | Excel / CSV export | 99 % | 100.0 % |
 | Clean scan (≥ 300 dpi) | 96 % | 100.0 % |
-| Rotated or noisy scan (~200 dpi) | 73 % | 100.0 % (pre-fill accuracy for the rest: 99.8 %) |
+| Rotated or noisy scan (~200 dpi) | 71 % | 100.0 % (pre-fill accuracy for the rest: 99.8 %) |
 | Fax (< 200 dpi), narrative claim statements | 0 % (always reviewed) | pre-fill only |
 
-These figures come from 302 generated documents of five fictional carriers. Real loss runs are messier. The numbers that count come from the sealed blind test on State Fund's own archive.
+These figures come from 332 generated documents of five fictional carriers (corpus v5, the run the prompt gate holds). Real loss runs are messier. The numbers that count come from the sealed blind test on State Fund's own archive.
 
 ## Where it does not work well
 

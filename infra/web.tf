@@ -14,10 +14,13 @@ resource "azurerm_static_web_app" "web" {
 locals {
   # Origins allowed to call the API from a browser: the Static Web App (production and preview environments share
   # the azurestaticapps.net host family) plus any extra origins (local Vite dev server).
+  # Brief 30 item 50: the local dev-server origin only in the poc environment unless web_extra_origins says otherwise.
+  web_extra_origins = var.web_extra_origins != null ? var.web_extra_origins : (local.org_posture ? [] : ["http://localhost:5173"])
+
   web_origins = concat(
     ["https://${azurerm_static_web_app.web.default_host_name}"],
     var.web_preview_origins,
-    var.web_extra_origins,
+    local.web_extra_origins,
   )
 }
 
@@ -34,7 +37,7 @@ resource "azurerm_static_web_app" "demo" {
 }
 
 # Set demo_custom_domain only after the DNS record exists (cname-delegation validates on create):
-#   CNAME  <demo_custom_domain>  ->  <output demo_default_host>   (Cloudflare: DNS only, grey cloud; a proxied record
+#   CNAME  <demo_custom_domain>  ->  <output demo_default_host>   (your DNS provider: DNS only, not proxied; a proxied record
 #   hides the CNAME from validation and breaks the managed certificate)
 resource "azurerm_static_web_app_custom_domain" "demo" {
   count             = var.demo_custom_domain == null ? 0 : 1

@@ -1,5 +1,6 @@
 using LossRun.Api.Contracts;
 using Microsoft.DurableTask;
+using Microsoft.Extensions.Logging;
 
 namespace LossRun.Orchestration;
 
@@ -7,11 +8,43 @@ namespace LossRun.Orchestration;
 // fake TaskOrchestrationContext. Deterministic: no I/O, clock only via context.CurrentUtcDateTime; every payload is small
 // (ids and blob paths), because Durable Task Scheduler messages are capped at 1 MB.
 
+/// <summary>
+/// Brief 33 (ADR 0028): the activities that are safe to run again (every one idempotent: keyed writes, put-if-absent, the decision and completion
+/// keys, ParseFile's reuse of stored CU results) retry a failure only when config/retry-policy.json classifies it transient. The layers below
+/// already retried what they can (Blob read-modify-write, the Azure SDK pipelines, EF on SQL), so a permanent or unknown failure fails at once,
+/// with its cause. Learn and Delta are never retried here: paid model calls with their own cap and 429 loop.
+/// </summary>
+public static class ActivityRetry
+{
+    /// <param name="retrying">Called before each retry with "retry 2/3: HttpRequestException", for the progress line.</param>
+    public static TaskOptions Storage(RetryConfig config, Action<string>? retrying = null) => TaskOptions.FromRetryHandler(async ctx =>
+    {
+        var policy = config.Storage;
+        var failureClass = FailureClassifier.Classify(ctx.LastFailure, config);
+        if (failureClass == FailureClass.Unknown)
+        {
+            // Not retried: the type is not in the policy. The failure reaches FailUpload (or the decision loop), which escalates it by its type.
+            ctx.OrchestrationContext.CreateReplaySafeLogger("LossRun.Retry").LogWarning("Activity failure of unknown type {ErrorType} is not retried (config/retry-policy.json)",
+                ctx.LastFailure.ErrorType);
+        }
+
+        if (failureClass != FailureClass.Transient || ctx.LastAttemptNumber >= policy.MaxAttempts || ctx.TotalRetryTime >= policy.MaxTotal)
+        {
+            return false;
+        }
+
+        retrying?.Invoke($"retry {ctx.LastAttemptNumber + 1}/{policy.MaxAttempts}: {FailureClassifier.Short(ctx.LastFailure.ErrorType)}");
+        await ctx.OrchestrationContext.CreateTimer(policy.Delay(ctx.LastAttemptNumber), CancellationToken.None).ConfigureAwait(true);
+        return true;
+    });
+}
+
 public static class ActivityNames
 {
     public const string ExpandUpload = nameof(ExpandUpload);
     public const string ParseFile = nameof(ParseFile);
     public const string RecordItems = nameof(RecordItems);
+    public const string FailUpload = nameof(FailUpload);
     public const string Route = nameof(Route);
     public const string Delta = nameof(Delta);
     public const string Learn = nameof(Learn);
@@ -33,16 +66,24 @@ public static class OrchestratorNames
 }
 
 /// <param name="ReviewTimeout">Durable timer raced with the review decision (default 7 days, from configuration).</param>
-public sealed record UploadInput(string UploadId, TimeSpan ReviewTimeout);
+/// <param name="Retry">Brief 33: config/retry-policy.json, carried in the input because an orchestrator never reads a file; null uses the embedded copy.</param>
+public sealed record UploadInput(string UploadId, TimeSpan ReviewTimeout, RetryConfig? Retry = null);
 
 public sealed record FileWork(string UploadId, string FileName);
 
 /// <summary>One document graph the parse produced that goes through format memory (a loss run or a loss-run segment).</summary>
-public sealed record DocumentWork(string UploadId, string DocumentId, string FileName, bool IsPdf);
+/// <param name="Retry">Brief 33: the upload's retry policy, handed to the document's sub-orchestration.</param>
+public sealed record DocumentWork(string UploadId, string DocumentId, string FileName, bool IsPdf, RetryConfig? Retry = null);
 
-public sealed record ParseResult(IReadOnlyList<ManifestItem> Items, IReadOnlyList<DocumentWork> LossRuns);
+/// <param name="CacheMisses">Brief 34 Answers 1: stored CU results not reused because a hash moved (the Functions trigger logs them).</param>
+public sealed record ParseResult(IReadOnlyList<ManifestItem> Items, IReadOnlyList<DocumentWork> LossRuns, IReadOnlyList<string>? CacheMisses = null);
 
 public sealed record ItemsInput(string UploadId, IReadOnlyList<ManifestItem> Items);
+
+/// <summary>Brief 23 follow-up: an upload whose orchestration failed (the error is in the orchestration status and telemetry).</summary>
+/// <param name="Step">Brief 26: the activity or sub-orchestration that failed; <paramref name="ErrorType"/> its exception type (the escalation key).</param>
+/// <param name="Classification">Brief 33: "permanent: InvalidOperationException" — whether anyone should expect it to heal.</param>
+public sealed record FailInput(string UploadId, string Error, string? Step = null, string? ErrorType = null, string? Classification = null);
 
 /// <param name="Tier">Routing tier name (RoutingTier).</param>
 /// <param name="FormatRef">Matched format (null on a miss).</param>
@@ -60,6 +101,13 @@ public sealed record PersistInput(DocumentWork Work, RouteResult Route, LearnRes
 
 /// <param name="ReviewKind">null, document-review (waits for a decision) or confirm-format (processed; waits for confirmation).</param>
 public sealed record DocumentOutcome(string DocumentId, string FinalTier, string? ReviewKind, int ClaimCount, decimal CostUsd);
+
+/// <summary>Final tiers of a decision that did not apply for a reason other than a failure.</summary>
+public static class DecisionOutcomes
+{
+    /// <summary>Brief 32 item 1: a concurrent decision on the same review committed first; this one changed nothing and the review is not open.</summary>
+    public const string NotPending = "not-pending";
+}
 
 public sealed record CompleteInput(string UploadId, IReadOnlyList<DocumentOutcome> Outcomes);
 
@@ -82,21 +130,41 @@ public static class UploadOrchestration
         var started = context.CurrentUtcDateTime;
         void Status(string step, string? detail = null, decimal cost = 0) =>
             context.SetCustomStatus(new UploadProgress(step, null, (long)(context.CurrentUtcDateTime - started).TotalMilliseconds, cost, detail));
+        var retry = input.Retry ?? RetryConfig.Embedded;
+        TaskOptions Storage(string step) => ActivityRetry.Storage(retry, detail => Status(step, detail));
 
         Status("expand");
-        var files = await context.CallActivityAsync<IReadOnlyList<FileWork>>(ActivityNames.ExpandUpload, input.UploadId);
+        var files = await context.CallActivityAsync<IReadOnlyList<FileWork>>(ActivityNames.ExpandUpload, input.UploadId, Storage("expand"));
 
         Status("parse", $"{files.Count} file(s)");
-        var parsed = await Task.WhenAll(files.Select(f => context.CallActivityAsync<ParseResult>(ActivityNames.ParseFile, f)));
-        var items = parsed.SelectMany(p => p.Items).ToList();
-        var lossRuns = parsed.SelectMany(p => p.LossRuns).ToList();
-        await context.CallActivityAsync(ActivityNames.RecordItems, new ItemsInput(input.UploadId, items));
+        DocumentOutcome[] outcomes;
+        UploadCompletion completion;
+        try
+        {
+            // Brief 33: ParseFile is retried like the storage activities now that a retry reuses the stored CU results instead of billing again.
+            var parsed = await Task.WhenAll(files.Select(f => context.CallActivityAsync<ParseResult>(ActivityNames.ParseFile, f, Storage("parse"))));
+            var items = parsed.SelectMany(p => p.Items).ToList();
+            var lossRuns = parsed.SelectMany(p => p.LossRuns).Select(w => w with { Retry = retry }).ToList();
+            await context.CallActivityAsync(ActivityNames.RecordItems, new ItemsInput(input.UploadId, items), Storage("record"));
 
-        Status("process", $"{lossRuns.Count} loss run(s), {items.Count - lossRuns.Count} other item(s)");
-        var outcomes = await Task.WhenAll(lossRuns.Select(work => context.CallSubOrchestratorAsync<DocumentOutcome>(OrchestratorNames.ProcessLossRun, work,
-            new SubOrchestrationOptions { InstanceId = OrchestratorNames.DocumentInstance(input.UploadId, work.DocumentId) })));
+            Status("process", $"{lossRuns.Count} loss run(s), {items.Count - lossRuns.Count} other item(s)");
+            outcomes = await Task.WhenAll(lossRuns.Select(work => context.CallSubOrchestratorAsync<DocumentOutcome>(OrchestratorNames.ProcessLossRun, work,
+                new SubOrchestrationOptions { InstanceId = OrchestratorNames.DocumentInstance(input.UploadId, work.DocumentId) })));
 
-        var completion = await context.CallActivityAsync<UploadCompletion>(ActivityNames.CompleteUpload, new CompleteInput(input.UploadId, outcomes));
+            completion = await context.CallActivityAsync<UploadCompletion>(ActivityNames.CompleteUpload, new CompleteInput(input.UploadId, outcomes), Storage("complete"));
+        }
+        catch (TaskFailedException e)
+        {
+            // Brief 23 follow-up: a failed parse left the manifest "processing" for good (the live outage of a missing
+            // changeset). The manifest says failed; the orchestration still fails, with the error in its status.
+            // Brief 33: the status and the escalation say whether the cause is expected to heal.
+            var classification = e.FailureDetails is { } details
+                ? FailureClassifier.Describe(FailureClassifier.Classify(details, retry), details.ErrorType, details.ErrorMessage) : null;
+            await context.CallActivityAsync(ActivityNames.FailUpload, new FailInput(input.UploadId, e.Message, e.TaskName, e.FailureDetails?.ErrorType,
+                e.FailureDetails is { } failure ? FailureClassifier.Reason(failure, retry) : null), Storage("fail"));
+            Status(UploadStatuses.Failed, classification ?? e.Message);
+            throw;
+        }
         var pending = outcomes.Where(o => o.ReviewKind is not null).Select(o => o.DocumentId).ToHashSet(StringComparer.Ordinal);
         Status(completion.Status, pending.Count == 0 ? null : $"{pending.Count} review item(s) open", completion.CostUsd);
 
@@ -111,7 +179,7 @@ public static class UploadOrchestration
             cancel.Cancel();
             if (winner == timer)
             {
-                await context.CallActivityAsync(ActivityNames.ExpireReviews, new ExpireInput(input.UploadId, [.. pending.Order(StringComparer.Ordinal)]));
+                await context.CallActivityAsync(ActivityNames.ExpireReviews, new ExpireInput(input.UploadId, [.. pending.Order(StringComparer.Ordinal)]), Storage("expire"));
                 expired = pending.Count;
                 break;
             }
@@ -122,7 +190,29 @@ public static class UploadOrchestration
                 continue; // a decision for a document that is not (or no longer) open
             }
 
-            await context.CallActivityAsync<DocumentOutcome>(ActivityNames.ApplyDecision, d);
+            DocumentOutcome applied;
+            try
+            {
+                applied = await context.CallActivityAsync<DocumentOutcome>(ActivityNames.ApplyDecision, d, Storage("decision"));
+            }
+            catch (TaskFailedException e)
+            {
+                // Brief 32 item 3: the activity failed after its retries (its own failure path failed too). The review stays open, and the loop
+                // keeps waiting, so the upload's other decisions are still applied.
+                pending.Add(d.DocumentId);
+                var why = e.FailureDetails is { } details
+                    ? FailureClassifier.Describe(FailureClassifier.Classify(details, retry), details.ErrorType, details.ErrorMessage) : "error";
+                Status(UploadStatuses.AwaitingReview, $"{d.DocumentId}: decision activity failed ({why}); {pending.Count} open", completion.CostUsd);
+                continue;
+            }
+
+            if (applied.ReviewKind is not null)
+            {
+                pending.Add(d.DocumentId); // brief 30 item 6: not applied (escalated); the review stays open for the next decision
+                Status(UploadStatuses.AwaitingReview, $"{d.DocumentId}: decision not applied; {pending.Count} open", completion.CostUsd);
+                continue;
+            }
+
             decided++;
             Status(pending.Count == 0 ? UploadStatuses.Completed : UploadStatuses.AwaitingReview, $"{d.Action} {d.DocumentId}; {pending.Count} open", completion.CostUsd);
         }
@@ -142,8 +232,11 @@ public static class LossRunOrchestration
         void Status(string step, decimal cost, string? detail = null) =>
             context.SetCustomStatus(new UploadProgress(step, work.DocumentId, (long)(context.CurrentUtcDateTime - started).TotalMilliseconds, cost, detail));
 
+        var retry = work.Retry ?? RetryConfig.Embedded;
+        TaskOptions Storage(string step) => ActivityRetry.Storage(retry, detail => Status(step, 0, detail));
+
         Status("fingerprint", 0);
-        var route = await context.CallActivityAsync<RouteResult>(ActivityNames.Route, work);
+        var route = await context.CallActivityAsync<RouteResult>(ActivityNames.Route, work, Storage("fingerprint"));
         Status("route", route.CostSoFar, $"{route.Tier}: {route.Badge}");
 
         LearnResult? learned = null;
@@ -159,7 +252,7 @@ public static class LossRunOrchestration
             {
                 // 12b: a document that queued behind the learn of its own new format (a burst of one carrier's files in one
                 // upload) routes again once it has the slot, and replays the format learned meanwhile instead of learning it again.
-                var again = await context.CallActivityAsync<RouteResult>(ActivityNames.Route, work);
+                var again = await context.CallActivityAsync<RouteResult>(ActivityNames.Route, work, Storage("route"));
                 route = again.Tier == "Learn" ? route : again;
             }
 
@@ -185,7 +278,7 @@ public static class LossRunOrchestration
         }
 
         Status("validate", learned?.CostSoFar ?? route.CostSoFar);
-        var outcome = await context.CallActivityAsync<DocumentOutcome>(ActivityNames.ValidateAndPersist, new PersistInput(work, route, learned));
+        var outcome = await context.CallActivityAsync<DocumentOutcome>(ActivityNames.ValidateAndPersist, new PersistInput(work, route, learned), Storage("validate"));
         Status("done", outcome.CostUsd, outcome.ReviewKind is null ? outcome.FinalTier : $"{outcome.FinalTier} · {outcome.ReviewKind}");
         return outcome;
     }

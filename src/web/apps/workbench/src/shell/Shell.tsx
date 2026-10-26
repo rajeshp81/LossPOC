@@ -1,6 +1,6 @@
 import { useEffect, type ReactNode } from "react";
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
-import { ChartColumn, Coins, Library, ListChecks, LogOut, MessageSquare, Upload } from "lucide-react";
+import { ChartColumn, Coins, Library, ListChecks, LogOut, MessageSquare, SearchCheck, Upload } from "lucide-react";
 import { CostLine, DensityToggle, SkipLink, ThemeToggle } from "@lossrun/ui";
 import { AUTH_MODE, ENVIRONMENT_LABEL, MOCK } from "../env.ts";
 import { useAuth } from "../auth/auth.ts";
@@ -10,7 +10,7 @@ import { LoginScreen } from "./Login.tsx";
 import { useWidth } from "./hooks.ts";
 
 interface NavItem {
-  to: "/upload" | "/reviews" | "/analytics" | "/chat" | "/costs" | "/formats";
+  to: "/upload" | "/reviews" | "/analytics" | "/chat" | "/costs" | "/formats" | "/escalations";
   label: string;
   icon: typeof Upload;
   reviewerOnly: boolean;
@@ -23,6 +23,7 @@ const NAV: NavItem[] = [
   { to: "/chat", label: "Chat", icon: MessageSquare, reviewerOnly: false },
   { to: "/costs", label: "Costs", icon: Coins, reviewerOnly: true },
   { to: "/formats", label: "Formats", icon: Library, reviewerOnly: true },
+  { to: "/escalations", label: "Investigate", icon: SearchCheck, reviewerOnly: true },
 ];
 
 /**
@@ -47,8 +48,8 @@ function SignedIn() {
   const me = useMe();
   const width = useWidth();
   const path = useRouterState({ select: (s) => s.location.pathname });
-  const canReview = me.data?.canReview ?? false;
-  const items = NAV.filter((n) => canReview || !n.reviewerOnly);
+  const canRead = me.data?.canRead ?? me.data?.canReview ?? false;
+  const items = NAV.filter((n) => canRead || !n.reviewerOnly);
 
   return (
     <div className={`app app--${width}`}>
@@ -70,7 +71,7 @@ function SignedIn() {
           })}
         </ul>
       </nav>
-      <TopBar canReview={canReview} role={me.data?.role} userId={me.data?.userId} />
+      <TopBar canReview={canRead} role={me.data?.role} userId={me.data?.userId} />
       <main id="main" className="main" tabIndex={-1}>
         {me.isError ? <p className="lr-error" role="alert">Could not reach the API: {(me.error as Error).message}</p> : null}
         {me.data ? <Outlet /> : null}
@@ -96,8 +97,9 @@ function TopBar({ canReview, role, userId }: { canReview: boolean; role?: string
         <span>{userId ?? "…"}</span>
         <span className="lr-meta">{role ?? ""}</span>
       </span>
-      {AUTH_MODE === "basic" ? (
-        <button type="button" className="lr-btn lr-btn--sm lr-btn--quiet lr-topbar__icon" onClick={signOut} aria-label="Sign out" title="Sign out">
+      {AUTH_MODE === "basic" || AUTH_MODE === "entra" ? (
+        <button type="button" className="lr-btn lr-btn--sm lr-btn--quiet lr-topbar__icon" aria-label="Sign out" title="Sign out"
+          onClick={() => (AUTH_MODE === "entra" ? void import("../auth/msal.ts").then((m) => m.signOutEntra()) : signOut())}>
           <LogOut size={16} aria-hidden="true" />
         </button>
       ) : null}
@@ -140,7 +142,7 @@ function MockRolePicker() {
           window.location.assign("/");
         }}
       >
-        {["Applicant", "Underwriter", "UWManager", "Admin"].map((r) => <option key={r}>{r}</option>)}
+        {["Applicant", "Underwriter", "UWManager", "Admin", "Engineer"].map((r) => <option key={r}>{r}</option>)}
       </select>
     </label>
   );

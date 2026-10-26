@@ -22,7 +22,8 @@ public sealed record Verification(
     int TotalsChecks,
     string FileKind = "pdf",
     double RequiredCoverage = 1.0,
-    bool CarrierFromContext = false)
+    bool CarrierFromContext = false,
+    IReadOnlyList<string>? DocumentFacts = null)
 {
     public const string PdfTotalsGate = "pdf-totals";
     public const string SpreadsheetTotalsGate = "spreadsheet-totals";
@@ -44,6 +45,13 @@ public sealed record Verification(
             return null;
         }
 
+        // Brief 17 Answers 2: a conditional component word read without its required column is published only when
+        // printed totals confirm the reading.
+        if (Replay.AmbiguousComposites.Count > 0 && TotalsTie != true)
+        {
+            return null;
+        }
+
         if (MissingRequired.Count == 0 && TotalsTie == true)
         {
             return FileKind == "spreadsheet" ? SpreadsheetTotalsGate : PdfTotalsGate;
@@ -58,7 +66,7 @@ public sealed record Verification(
 
     /// <summary>Lower is better: ranks attempts so exhaustion hands Review the best one.</summary>
     public int Penalty => HardFailures.Count * 100 + MissingRequired.Count * 40 + Unmapped.Count * 20 + Issues.Count * 5 + (TotalsTie == true ? 0 : 50)
-        + (Replay.Stats.ClaimRows == 0 ? 500 : 0);
+        + (Replay.Stats.ClaimRows == 0 && !LearnGate.IsSummaryOnly(Replay.Document) ? 500 : 0);
 
     /// <summary>One line for the spec's learning record and the CLI.</summary>
     public string Summary =>
@@ -85,6 +93,11 @@ public sealed record Verification(
         foreach (var m in MissingRequired)
         {
             sb.AppendLine(CultureInfo.InvariantCulture, $"- missing: {m}");
+        }
+
+        foreach (var ambiguous in Replay.AmbiguousComposites)
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"- {ambiguous}: map it to the total, or keep it only if printed totals reconcile");
         }
 
         foreach (var issue in Issues.Take(20))
@@ -122,6 +135,42 @@ public sealed record Verification(
 
 public static class SpecVerifier
 {
+    /// <summary>
+    /// Brief 22 Answers 6 (learn-gate <c>summaryOnly.everyAmountChecked</c>): the money amounts a summary-only replay read on its
+    /// period rows or report totals that no passing printed-total check (R-26 for that component and measure) covers. A tie on
+    /// incurred and the claim count let a spec publish two analysis columns read as recoveries; each such amount is an issue.
+    /// </summary>
+    internal static List<string> UncheckedAmounts(LossRunDocument document, IReadOnlyList<RuleOutcome> outcomes, IReadOnlyList<string> totalsRules)
+    {
+        var read = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var totals in document.PolicyPeriods.Select(p => p.Subtotals).Append(document.ReportTotals).OfType<Totals>())
+        {
+            var node = System.Text.Json.JsonSerializer.SerializeToNode(totals, CanonicalJson.Options)!.AsObject();
+            foreach (var (name, value) in node)
+            {
+                if (value is System.Text.Json.Nodes.JsonObject measures)
+                {
+                    foreach (var (measure, amount) in measures)
+                    {
+                        if (amount is System.Text.Json.Nodes.JsonValue)
+                        {
+                            read.Add($"{name}.{measure}");
+                        }
+                    }
+                }
+                else if (value is System.Text.Json.Nodes.JsonValue && name.StartsWith("recover", StringComparison.Ordinal))
+                {
+                    read.Add(name);
+                }
+            }
+        }
+
+        var checkedAmounts = outcomes.Where(o => totalsRules.Contains(o.RuleId) && o.Status == RuleStatus.Pass && o.Bindings is { } b && b.ContainsKey("c") && b.ContainsKey("m"))
+            .Select(o => $"{o.Bindings!["c"]}.{o.Bindings["m"]}").ToHashSet(StringComparer.Ordinal);
+        return [.. read.Where(a => !checkedAmounts.Contains(a))
+            .Select(a => $"gate: summary-only amount {a} is checked by no printed total ({string.Join("/", totalsRules)}); map an amount only when the run prints a grand total for it, else list its column in ignoredHeaders")];
+    }
+
     public static Verification Verify(DocumentGraph graph, CarrierFormat spec, SubmissionContext? submission = null, Glossary? glossary = null)
     {
         var replay = ReplayEngine.Execute(graph, spec, glossary: glossary, submission: submission);
@@ -131,16 +180,53 @@ public static class SpecVerifier
         var document = replay.Document;
         var gate = LearnGate.Default;
         var missing = gate.Missing(document).ToList();
-        if (replay.Stats.ClaimRows == 0 && document.NoLossesStatement != true)
+        if (replay.Stats.ClaimRows == 0 && document.NoLossesStatement != true && !LearnGate.IsSummaryOnly(document))
         {
             missing.Insert(0, "claim rows (no claim row was read)");
         }
 
-        var totals = replay.RuleOutcomes.Where(o => gate.TotalsRules.Contains(o.RuleId) && o.Status is RuleStatus.Pass or RuleStatus.Fail or RuleStatus.NotInformative).ToList();
+        var totalsRules = gate.TotalsRulesFor(document);
+        var totals = replay.RuleOutcomes.Where(o => totalsRules.Contains(o.RuleId) && o.Status is RuleStatus.Pass or RuleStatus.Fail or RuleStatus.NotInformative).ToList();
         bool? tie = totals.Count == 0 ? null : totals.All(o => o.Status != RuleStatus.Fail);
         var carrierFromContext = submission?.CarrierHint is { Length: > 0 } hint
             && FormatFingerprinter.SameCarrier(hint, document.CarrierName ?? spec.CarrierName);
-        return new Verification(replay, hard, soft, replay.UnmappedHeaders, missing, [.. replay.Issues, .. SpecLint.Check(spec, replay, graph, glossary)], tie, totals.Count,
-            spec.FileKind == "spreadsheet" ? "spreadsheet" : "pdf", gate.Coverage(document), carrierFromContext);
+        List<string> uncheckedAmounts = gate.SummaryOnly.EveryAmountChecked && LearnGate.IsSummaryOnly(document) ? UncheckedAmounts(document, replay.RuleOutcomes, gate.SummaryOnly.TotalsRules) : [];
+        return new Verification(replay, hard, soft, replay.UnmappedHeaders, missing, [.. replay.Issues, .. SpecLint.Check(spec, replay, graph, glossary), .. uncheckedAmounts], tie, totals.Count,
+            spec.FileKind == "spreadsheet" ? "spreadsheet" : "pdf", gate.Coverage(document), carrierFromContext, DocumentFacts(graph, missing, glossary));
+    }
+
+    /// <summary>
+    /// Brief 23: why a required document or period field is missing, when the reason is what the document prints rather than
+    /// a gap in the spec: no valuation date anywhere in the header block; a losses window printed where a policy period would
+    /// be. Review then states a document fact.
+    /// </summary>
+    internal static List<string> DocumentFacts(DocumentGraph graph, IReadOnlyList<string> missing, Glossary? glossary = null)
+    {
+        var facts = new List<string>();
+        if (graph.Words.Count == 0)
+        {
+            return facts;
+        }
+
+        var header = graph.HeaderFields ?? HeaderFields.Detect(graph, glossary ?? CanonicalData.Glossary);
+        if (missing.Contains("document.valuationDate") && !header.Any(h => h.Field == "document.valuationDate"))
+        {
+            facts.Add("document fact: the run prints no valuation (as-of) date");
+        }
+
+        if (missing.Any(m => m.EndsWith("effectiveDate", StringComparison.Ordinal) || m.EndsWith("expirationDate", StringComparison.Ordinal))
+            && !header.Any(h => h.Field == "period.effectiveDate"))
+        {
+            facts.Add(header.FirstOrDefault(h => h.Field == HeaderFields.LossWindow) is { } window
+                ? $"document fact: the run prints a losses window (\"{window.Label}\"), not a policy period"
+                : "document fact: the run prints no policy period");
+        }
+
+        if (missing.Any(m => m.EndsWith("policyNumber", StringComparison.Ordinal)) && !header.Any(h => h.Field == "period.policyNumber"))
+        {
+            facts.Add("document fact: the run prints no policy number in its header");
+        }
+
+        return facts;
     }
 }

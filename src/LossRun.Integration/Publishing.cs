@@ -16,6 +16,9 @@ public static class CommandHeaders
 {
     public const string Kind = "kind";
     public const string QuoteId = "quoteId";
+
+    /// <summary>Brief 24 step 3: the quote revision a command carries (also in its body), for receivers that read properties.</summary>
+    public const string QuoteRevision = "quoteRevision";
     public const string IdempotencyKey = "Idempotency-Key";
     public const string Correlation = "X-LossRun-Outbox-Id";
 
@@ -46,6 +49,12 @@ public sealed class ServiceBusOutboxPublisher(ServiceBusSender sender) : IOutbox
         if (message.QuoteId is { } q)
         {
             m.ApplicationProperties[CommandHeaders.QuoteId] = q;
+        }
+
+        if (System.Text.Json.Nodes.JsonNode.Parse(message.PayloadJson) is System.Text.Json.Nodes.JsonObject body && body["quoteRevision"] is System.Text.Json.Nodes.JsonValue v
+            && v.TryGetValue<int>(out var revision))
+        {
+            m.ApplicationProperties[CommandHeaders.QuoteRevision] = revision;
         }
 
         return m;

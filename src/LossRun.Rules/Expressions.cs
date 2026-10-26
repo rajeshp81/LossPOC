@@ -31,7 +31,8 @@ public enum CmpOp
     Ge,
 }
 
-public sealed record CmpExpr(CmpOp Op, Expr Left, Expr Right, decimal Tolerance) : Expr;
+/// <param name="Normalize">Brief 35 (R-34): <c>text</c> compares strings as normalized text (case, punctuation and spacing ignored).</param>
+public sealed record CmpExpr(CmpOp Op, Expr Left, Expr Right, decimal Tolerance, string? Normalize = null) : Expr;
 public sealed record AndExpr(IReadOnlyList<Expr> Operands) : Expr;
 public sealed record OrExpr(IReadOnlyList<Expr> Operands) : Expr;
 public sealed record NotExpr(Expr Operand) : Expr;
@@ -67,7 +68,13 @@ internal static class ExprParser
                 var other => throw new RuleCatalogException($"{where}: unknown cmp operator '{other}'."),
             };
             var tolerance = obj["tolerance"] is { } t ? t.GetValue<decimal>() : 0m;
-            return new CmpExpr(op, Parse(obj["left"], where + ".left"), Parse(obj["right"], where + ".right"), tolerance);
+            var normalize = obj["normalize"]?.GetValue<string>() switch
+            {
+                null => null,
+                "text" => "text",
+                var other => throw new RuleCatalogException($"{where}: unknown cmp normalizer '{other}'."),
+            };
+            return new CmpExpr(op, Parse(obj["left"], where + ".left"), Parse(obj["right"], where + ".right"), tolerance, normalize);
         }
 
         if (obj.Count != 1)

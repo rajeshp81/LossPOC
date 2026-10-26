@@ -7,7 +7,7 @@ namespace LossRun.Data;
 /// <summary>
 /// Format memory with Azure SQL as the source (brief 09 §1 0006): specs in dbo.FormatVersion (immutable per version),
 /// lifecycle columns on the same row, per-field counters in dbo.FormatFieldStats. Every publish is also written to
-/// <paramref name="cache"/> (Blob), which keeps the centroids and the learned glossary. Formats served from a read-only
+/// <paramref name="cache"/> (Blob), which keeps the centroids. Learned glossary aliases live in dbo.GlossaryAlias (ADR 0019). Formats served from a read-only
 /// layer (<paramref name="readOnlySpecs"/>, the checked-in hand specs) are registered here on their first stats update,
 /// so their counters and lifecycle (approve, retire) live in SQL too; the index leaves them to that layer.
 /// </summary>
@@ -126,10 +126,97 @@ public sealed class SqlFormatRegistry(Func<LossRunDbContext> contexts, IFormatRe
         }).ConfigureAwait(false);
     }
 
-    public Task<LearnedGlossary> GetLearnedGlossaryAsync(CancellationToken cancellationToken = default) => cache.GetLearnedGlossaryAsync(cancellationToken);
+    /// <summary>ADR 0019: learned aliases from dbo.GlossaryAlias (system-versioned) with their evidence (dbo.GlossaryAliasEvidence, append-only).</summary>
+    public async Task<LearnedGlossary> GetLearnedGlossaryAsync(CancellationToken cancellationToken = default)
+    {
+        await using var db = contexts();
+        return await LoadAliasesAsync(db, cancellationToken).ConfigureAwait(false);
+    }
 
-    public Task AppendLearnedMappingsAsync(IReadOnlyList<LearnedMapping> mappings, CancellationToken cancellationToken = default) =>
-        cache.AppendLearnedMappingsAsync(mappings, cancellationToken);
+    /// <summary>
+    /// One lifecycle step in one transaction: the alias table is locked (low volume: learns, accepted replays and reviews),
+    /// the step runs on the loaded aliases, changed rows are updated (history keeps the previous version) and new evidence
+    /// rows are inserted. Evidence is never updated or deleted (ledger).
+    /// </summary>
+    public async Task<IReadOnlyList<AliasChange>> UpdateLearnedGlossaryAsync(Func<LearnedGlossary, IReadOnlyList<AliasChange>> update, CancellationToken cancellationToken = default)
+    {
+        await using var db = contexts();
+        var strategy = db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+            db.ChangeTracker.Clear();
+            await using var tx = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            await db.Database.ExecuteSqlRawAsync("SELECT TOP (0) Id FROM dbo.GlossaryAlias WITH (TABLOCKX, HOLDLOCK)", cancellationToken).ConfigureAwait(false);
+            var glossary = await LoadAliasesAsync(db, cancellationToken).ConfigureAwait(false);
+            var evidenceBefore = glossary.Mappings.SelectMany(m => m.Evidence.Select(e => (m.Id!, e.DocumentId))).ToHashSet();
+            var changes = update(glossary);
+
+            var rows = await db.GlossaryAliases.ToDictionaryAsync(r => r.Id, cancellationToken).ConfigureAwait(false);
+            foreach (var alias in glossary.Mappings)
+            {
+                alias.Id ??= alias.Key;
+                if (!rows.TryGetValue(alias.Id, out var row))
+                {
+                    db.GlossaryAliases.Add(row = new GlossaryAliasRow { Id = alias.Id });
+                }
+
+                Copy(alias, row);
+                foreach (var e in alias.Evidence.Where(e => !evidenceBefore.Contains((alias.Id, e.DocumentId))))
+                {
+                    db.GlossaryAliasEvidence.Add(new GlossaryAliasEvidenceRow
+                    {
+                        AliasId = alias.Id, DocumentId = e.DocumentId, FormatRef = e.FormatRef, Route = e.Route, TotalsTie = e.TotalsTie, AtUtc = e.AtUtc.UtcDateTime,
+                    });
+                }
+            }
+
+            foreach (var removed in rows.Values.Where(r => glossary.Mappings.All(m => m.Id != r.Id)))
+            {
+                db.GlossaryAliases.Remove(removed); // merged into another alias by a reviewer's edit; its history stays
+            }
+
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return changes;
+        }).ConfigureAwait(false);
+    }
+
+    private static async Task<LearnedGlossary> LoadAliasesAsync(LossRunDbContext db, CancellationToken cancellationToken)
+    {
+        var evidence = (await db.GlossaryAliasEvidence.AsNoTracking().ToListAsync(cancellationToken).ConfigureAwait(false)).ToLookup(e => e.AliasId);
+        var aliases = await db.GlossaryAliases.AsNoTracking().OrderBy(a => a.FirstSeenUtc).ThenBy(a => a.Id).ToListAsync(cancellationToken).ConfigureAwait(false);
+        return new LearnedGlossary
+        {
+            Mappings = aliases.Select(r => new LearnedMapping
+            {
+                Id = r.Id, Header = r.Header, CanonicalField = r.CanonicalField, Status = r.Status, CarrierName = r.CarrierName, FormatId = r.FormatId,
+                FormatVersion = r.FormatVersion, FirstSeenDocumentId = r.FirstSeenDocumentId, FirstSeenUtc = Utc(r.FirstSeenUtc),
+                LearnedBy = new LearnedBy { Model = r.LearnedModel, ModelVersion = r.LearnedModelVersion, PromptVersion = r.PromptVersion },
+                Confidence = r.Confidence, TotalsTie = r.TotalsTie, VerificationGate = r.VerificationGate, ReviewedBy = r.ReviewedBy,
+                ActivatedBy = r.ActivatedBy, ActivatedUtc = r.ActivatedUtc is { } a ? Utc(a) : null, ActivationReason = r.ActivationReason,
+                RetiredBy = r.RetiredBy, RetiredUtc = r.RetiredUtc is { } t ? Utc(t) : null, RetiredReason = r.RetiredReason,
+                RetiredAuditEventId = r.RetiredAuditEventId, EditedFrom = r.EditedFrom,
+                Evidence = [.. evidence[r.Id].OrderBy(e => e.AtUtc).ThenBy(e => e.DocumentId, StringComparer.Ordinal).Select(e => new AliasEvidence
+                {
+                    DocumentId = e.DocumentId, FormatRef = e.FormatRef, Route = e.Route, TotalsTie = e.TotalsTie, AtUtc = Utc(e.AtUtc),
+                })],
+            }).ToList(),
+        };
+    }
+
+    private static DateTimeOffset Utc(DateTime value) => new(DateTime.SpecifyKind(value, DateTimeKind.Utc));
+
+    private static void Copy(LearnedMapping alias, GlossaryAliasRow row)
+    {
+        (row.Header, row.CanonicalField, row.Status, row.CarrierName, row.FormatId, row.FormatVersion) =
+            (alias.Header, alias.CanonicalField, alias.Status, alias.CarrierName, alias.FormatId, alias.FormatVersion);
+        (row.FirstSeenDocumentId, row.FirstSeenUtc, row.LearnedModel, row.LearnedModelVersion, row.PromptVersion, row.Confidence) =
+            (alias.FirstSeenDocumentId, alias.FirstSeenUtc.UtcDateTime, alias.LearnedBy.Model, alias.LearnedBy.ModelVersion, alias.LearnedBy.PromptVersion, alias.Confidence);
+        (row.TotalsTie, row.VerificationGate, row.ReviewedBy, row.ActivatedBy, row.ActivatedUtc, row.ActivationReason) =
+            (alias.TotalsTie, alias.VerificationGate, alias.ReviewedBy, alias.ActivatedBy, alias.ActivatedUtc?.UtcDateTime, alias.ActivationReason);
+        (row.RetiredBy, row.RetiredUtc, row.RetiredReason, row.RetiredAuditEventId, row.EditedFrom) =
+            (alias.RetiredBy, alias.RetiredUtc?.UtcDateTime, alias.RetiredReason, alias.RetiredAuditEventId, alias.EditedFrom);
+    }
 
     /// <summary>Copies a spec and its stats from another registry (backfill), keeping the cache untouched.</summary>
     public async Task ImportAsync(CarrierFormat format, FieldStats stats, CancellationToken cancellationToken = default)

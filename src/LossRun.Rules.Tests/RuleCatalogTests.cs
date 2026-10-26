@@ -11,15 +11,17 @@ public class RuleCatalogTests
     [Fact]
     public void Embedded_catalog_loads_and_targets_the_current_schema()
     {
-        Assert.Equal("0.4.0", Catalog.CatalogVersion);
+        Assert.Equal("0.12.0", Catalog.CatalogVersion);
         Assert.Equal(CanonicalData.SchemaVersion, Catalog.SchemaVersion);
-        Assert.Equal(26, Catalog.Rules.Count);
+        Assert.Equal(33, Catalog.Rules.Count); // R-01..R-32 and R-34; R-33 is a quote rule
     }
 
     [Fact]
     public void Rule_ids_are_sequential_and_all_provisional_until_the_client_catalog_lands()
     {
-        Assert.Equal(Enumerable.Range(1, Catalog.Rules.Count).Select(i => $"R-{i:00}"), Catalog.Rules.Select(r => r.Id));
+        // Document rules and quote rules share one id sequence (R-33 is the quote rule; brief 35 added R-34 after it).
+        Assert.Equal(Enumerable.Range(1, Catalog.Rules.Count + Catalog.QuoteRules.Count).Select(i => $"R-{i:00}"),
+            Catalog.Rules.Select(r => r.Id).Concat(Catalog.QuoteRules.Select(q => q.Id)).Order(StringComparer.Ordinal));
         Assert.All(Catalog.Rules, r => Assert.Equal("provisional", r.Status));
         Assert.All(Catalog.Rules, r => Assert.Contains("evaluation-and-wc-domain.md", r.Source));
     }
@@ -33,7 +35,7 @@ public class RuleCatalogTests
             "Closed claims carry zero reserves", "Medical-only claims carry zero indemnity", "Date of injury not after valuation date",
             "Date of injury not after date reported", "Date of injury falls within the claim's policy period", "No duplicate claim numbers within the run",
             "Policy-period money subtotals reconcile to claim rows (±$1)", "Policy-period claim counts reconcile to claim rows",
-            "'No losses' statement means zero claim rows", "Valuation date is current for the quote", "Reopened claims show an open reserve", // brief 08: prior-close part dropped (no close-date column ≠ a defect)
+            "'No losses' statement means zero claim rows for that policy period", // ADR 0016: scoped per period "Valuation date is current for the quote", "Reopened claims show an open reserve", // brief 08: prior-close part dropped (no close-date column ≠ a defect)
             "Jurisdiction is California", "Line of business is workers' compensation",
         ];
 
@@ -160,7 +162,7 @@ public class RuleCatalogTests
             return segments.Length == 2 && typeof(RuleContext).GetProperty(char.ToUpperInvariant(segments[1][0]) + segments[1][1..]) is not null;
         }
 
-        if (path is "document.claims" or "period.claims" or "document.policyPeriods")
+        if (path is "document.claims" or "period.claims" or "document.policyPeriods" or "document.keptRows" or "period.keptRows")
         {
             return true;
         }

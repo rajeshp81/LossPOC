@@ -48,6 +48,9 @@ public sealed record CallsRow(string Carrier, int Docs, int LearnCalls, double P
 public sealed class EvalReport
 {
     public RunMetadata? Run { get; set; }
+
+    /// <summary>Brief 31 Answers 2: the truth the numbers are scored against (generator version and seed), stamped on every table.</summary>
+    public string? TruthVersion { get; set; }
     public int Documents { get; set; }
     public int FieldValues { get; set; }
     public decimal TotalCostUsd { get; set; }
@@ -107,6 +110,7 @@ public static class Report
         var r = new EvalReport
         {
             Run = s.Run,
+            TruthVersion = s.TruthVersion,
             Documents = s.Docs.Count,
             FieldValues = s.Fields.Count,
             TotalCostUsd = s.Docs.Sum(d => d.CostUsd),
@@ -234,10 +238,18 @@ public static class Report
 
     /// <summary>Deck rows, in deck order; every document falls in exactly one (narrative first, whatever its rendering).</summary>
     public static readonly string[] DeckRows =
-        ["native PDF, recurring template", "native PDF, first-seen template", "XLSX / CSV", "scan ≥ 300 dpi", "scan 200 dpi rotated", "fax < 200 dpi", "narrative statement", "ZIP package"];
+        ["native PDF, recurring template", "native PDF, first-seen template", "XLSX / CSV", "scan ≥ 300 dpi", "scan 200 dpi rotated", "fax < 200 dpi", "narrative statement", "ZIP package",
+         "construct: two-line records (c6)", "construct: one table per claim (c7)", "construct: stacked cells (c8)", "construct: component-sum headers (c9)",
+         "construct: measures as rows (c10)"];
 
+    // Corpus v4 (brief 19 Answers 5): the ADR 0018 construct carriers are their own rows, so the table shows them explicitly.
     public static string DeckRowOf(DocOutcome d) => d switch
     {
+        _ when d.Strata.Contains(Strata.TwoLineRecords) => DeckRows[8],
+        _ when d.Strata.Contains(Strata.ClaimPerTable) => DeckRows[9],
+        _ when d.Strata.Contains(Strata.StackedColumns) => DeckRows[10],
+        _ when d.Strata.Contains(Strata.ComponentSum) => DeckRows[11],
+        _ when d.Strata.Contains(Strata.MeasuresAsRows) => DeckRows[12],
         { Layout: "narrative" } => DeckRows[6],
         { Bucket: "native-pdf", Template: "first-seen" } => DeckRows[1],
         { Bucket: "native-pdf" } => DeckRows[0],
@@ -276,6 +288,8 @@ public static class Report
                 ? $"insufficient sample (n = {docs.Count} document{(docs.Count == 1 ? "" : "s")}): no verdict"
                 : committed
                 ? deliveredAccuracy.N == 0 ? "nothing delivered" : deliveredAccuracy.Value >= target ? deliveredAccuracy.Lower >= target ? "met" : "met (CI lower bound below target)" : "**not met**"
+                : name.StartsWith("construct:", StringComparison.Ordinal)
+                    ? $"measured, not committed (construct coverage: first document learned, then replayed); review rate {Pct(reviewRate.Value)}"
                 : name is "scan 200 dpi rotated" or "ZIP package"
                     ? $"measured, not committed; review rate {Pct(reviewRate.Value)}, pre-fill {(preFill.N == 0 ? "—" : Pct(preFill.Value))}"
                     : name == "narrative statement"
@@ -298,6 +312,25 @@ public static class Report
         "Synthetic corpus: generated documents from five fictional carriers, not client documents. Real carrier documents will be messier; " +
         "the sealed blind set on the client's archive is the number that counts. Rows with fewer than 5 documents are an insufficient sample, not a result.";
 
+    /// <summary>
+    /// The versions a table was produced with: run time, code, mode, models, prompt, gate, catalog, prices, the run's corpus and (brief 31 Answers 2) the
+    /// truth it is scored against. Null without a run.json and a truth version.
+    /// </summary>
+    public static string? Stamp(EvalReport r)
+    {
+        var run = r.Run;
+        var truth = r.TruthVersion is { } t ? $"truth `{t}`" : null;
+        if (run is null)
+        {
+            return truth is null ? null : $"Scored against {truth}";
+        }
+
+        return string.Create(CultureInfo.InvariantCulture,
+            $"Run {run.StartedAt:yyyy-MM-dd HH:mm}–{run.FinishedAt:HH:mm} UTC · git `{run.GitSha[..Math.Min(10, run.GitSha.Length)]}` · mode {run.Mode}{(run.CuInline ? " (CU inline)" : " (CU async)")} · "
+            + $"learn `{run.LearnModel}@{run.LearnModelVersion}` · prompt `{run.PromptVersion}` · gate `{run.LearnGateVersion}` · catalog `{run.CatalogVersion}` · prices `{run.PriceTableVersion}` · "
+            + $"corpus `{run.CorpusGeneratorVersion}`{(run.CorpusSeed is { } seed ? $" seed {seed}" : "")}{(truth is null ? "" : $" · {truth}")}");
+    }
+
     /// <summary>The deck table on its own (deck-table.md): rows by input type, three columns with CIs, no blended headline.</summary>
     public static string DeckMarkdown(EvalReport r)
     {
@@ -305,6 +338,11 @@ public static class Report
             p is null || p.N == 0 ? none : row.Insufficient ? $"insufficient sample (n = {row.Docs} document{(row.Docs == 1 ? "" : "s")})" : p.Format();
 
         var sb = new StringBuilder();
+        if (Stamp(r) is { } stamp)
+        {
+            sb.AppendLine(stamp).AppendLine();
+        }
+
         sb.AppendLine(CultureInfo.InvariantCulture, $"> {DeckCaveat}");
         sb.AppendLine();
         sb.AppendLine("| Input type | Docs | Delivered key-field accuracy | Review rate | Pre-fill key-field accuracy (reviewed docs) | Learn calls / doc | Commitment |");
@@ -360,10 +398,9 @@ public static class Report
         var run = r.Run;
         sb.AppendLine("# Evaluation report — synthetic corpus");
         sb.AppendLine();
-        if (run is not null)
+        if (Stamp(r) is { } stamp)
         {
-            sb.AppendLine(CultureInfo.InvariantCulture, $"Run {run.StartedAt:yyyy-MM-dd HH:mm}–{run.FinishedAt:HH:mm} UTC · git `{run.GitSha[..Math.Min(10, run.GitSha.Length)]}` · mode {run.Mode}{(run.CuInline ? " (CU inline)" : " (CU async)")} · " +
-                $"learn `{run.LearnModel}@{run.LearnModelVersion}` · prompt `{run.PromptVersion}` · gate `{run.LearnGateVersion}` · catalog `{run.CatalogVersion}` · prices `{run.PriceTableVersion}` · corpus `{run.CorpusGeneratorVersion}`{(run.CorpusSeed is { } seed ? $" seed {seed}" : "")}");
+            sb.AppendLine(stamp);
             sb.AppendLine();
         }
 

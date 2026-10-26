@@ -59,7 +59,7 @@ Microsoft gives 60 days' notice. Standard deployments may auto-upgrade, so pin v
 |---|---|---|
 | Azure SQL (system of record) | Point-in-time restore, 7 days on GP serverless. The ledger digests in immutable Blob verify the restored history (`audit-proof`) | 5–10 min / about 1 h |
 | Blob (uploads, extractions, formats) | Soft delete and versioning per the storage account settings. Production: geo-redundant storage | Minutes / about 1 h |
-| Function App | Redeploy from git (`infra/scripts/deploy-functions.ps1`). Stateless | — / 15 min |
+| Function App | Redeploy from git (`infra/scripts/deploy-functions.ps1`). Stateless. The script refuses to deploy with pending database changesets and ends with a smoke upload that must publish (§7.6) | — / 15 min |
 | Durable Task Scheduler | In-flight orchestrations replay. A lost upload is re-submitted with the same `Idempotency-Key` | — / 15 min |
 | Infrastructure | `terraform apply` from `infra/` (remote state in Azure Storage) | — / 1–2 h |
 | AI Search index | Rebuild: `lossrun chat init-index`, then `lossrun chat reindex --from-api` | — / about 1 h |
@@ -68,7 +68,16 @@ Microsoft gives 60 days' notice. Standard deployments may auto-upgrade, so pin v
 - A paired-region plan for SQL (failover group) and storage (GRS).
 - The SQL region move (runbook §SQL region move) first.
 
-## 7.6 Other procedures already in the runbook
+## 7.6 Deploy (brief 23 Answers 4: mandatory gates)
+
+1. **Database first.** Run `lossrun-db plan`, then `lossrun-db deploy`, against the environment (runbook §Deploy). Every changeset is rerunnable.
+2. **App deploy.** Run `infra/scripts/deploy-functions.ps1` and, for the workbench, `infra/scripts/deploy-web.ps1`. Both run `lossrun-db deploy --check` first and stop on pending or drifted changesets.
+3. **Smoke upload.** Both scripts end with one synthetic fixture through the live API (`Q-SMOKE`, a retired quote). It must reach a published tier, or the deploy is reported failed.
+4. **Record.** Log the deploy and the smoke upload id in the bake-off log.
+
+**Why.** A changeset that never reached the live database stopped every upload at parse for about a day, unnoticed (brief 23).
+
+## 7.7 Other procedures already in the runbook
 
 - **Pre-bake-off format reset:** dry run, then the real reset the day before the blind set. Record `audit <id> / ledger tx <id>`.
 - **Demo days:** `demo_mode` on and off; the offline fallback host.

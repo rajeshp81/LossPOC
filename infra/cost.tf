@@ -46,7 +46,6 @@ resource "azapi_resource" "cost_export" {
   response_export_values = ["identity.principalId"]
 
   depends_on = [
-    azurerm_resource_provider_registration.cost_exports,
     azurerm_storage_container.data,
   ]
 }

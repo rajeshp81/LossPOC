@@ -104,17 +104,55 @@ public sealed class CompositeCostMeter(params ICostMeter[] meters) : ICostMeter
     }
 }
 
-public sealed record PriceEntry(string Service, string Meter, string? Model, string? DeploymentType, string Unit, decimal UnitPrice, string? RetailMeter, string Source, string RetrievedOn);
+/// <param name="BillMeterPrefixes">Brief 31 item 22: the Cost Management meter names this price is billed under (prefix match), for <c>lossrun eval reconcile</c>;
+/// the bill's names are not the retail meter names ("5.4 mini Inp", not "gpt-5.4-mini Dz input").</param>
+/// <param name="BillUnit">Tokens per billed unit on those meters (1,000,000 for model tokens, 1,000 for embeddings).</param>
+public sealed record PriceEntry(string Service, string Meter, string? Model, string? DeploymentType, string Unit, decimal UnitPrice, string? RetailMeter, string Source, string RetrievedOn,
+    IReadOnlyList<string>? BillMeterPrefixes = null, decimal? BillUnit = null);
 
 /// <summary>config/azure-prices.json: unit prices per service/meter(/model). Prices are configuration, never code.</summary>
 public sealed class PriceTable
 {
-    private PriceTable(string version, string region, IReadOnlyList<PriceEntry> prices)
+    private PriceTable(string version, string region, IReadOnlyList<PriceEntry> prices, IReadOnlyDictionary<string, string>? deployments = null)
     {
         Version = version;
         Region = region;
         Prices = prices;
+        Deployments = deployments ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     }
+
+    /// <summary>Brief 30 item 22: deployment name → model name, for deployments named apart from their model (Terraform's <c>Models__DeploymentModels</c>).</summary>
+    public IReadOnlyDictionary<string, string> Deployments { get; }
+
+    public PriceTable WithDeployments(IReadOnlyDictionary<string, string> deployments) =>
+        new(Version, Region, Prices, new Dictionary<string, string>(deployments, StringComparer.OrdinalIgnoreCase));
+
+    /// <summary>"deployment=model;deployment=model" (an app setting) → the map.</summary>
+    public PriceTable WithDeployments(string? text) => WithDeployments((text ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Select(p => p.Split('=', 2, StringSplitOptions.TrimEntries)).Where(p => p.Length == 2 && p[0].Length > 0 && p[1].Length > 0)
+        .GroupBy(p => p[0], StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First()[1], StringComparer.OrdinalIgnoreCase));
+
+    /// <summary>Brief 30 item 22: config/azure-prices.json from the app's config path when it is there (prices change without a build), else the embedded copy.</summary>
+    public static PriceTable FromFileOrEmbedded(string? path)
+    {
+        if (path is { Length: > 0 } && File.Exists(path))
+        {
+            try
+            {
+                return Load(File.ReadAllText(path));
+            }
+            catch (Exception e) when (e is JsonException or InvalidDataException or KeyNotFoundException or InvalidOperationException)
+            {
+                Console.Error.WriteLine($"price table {path} unreadable ({e.GetType().Name}); using the embedded copy");
+            }
+        }
+
+        return Embedded;
+    }
+
+    /// <summary>The model a usage event is priced as: its model name, else the deployment's model, else the deployment name itself.</summary>
+    public string? ModelOf(UsageEvent usage) => usage.ModelName
+        ?? (usage.ModelOrAnalyzer is { } d && Deployments.TryGetValue(d, out var model) ? model : usage.ModelOrAnalyzer);
 
     public string Version { get; }
     public string Region { get; }
@@ -132,9 +170,12 @@ public sealed class PriceTable
         return new PriceTable(root.GetProperty("priceTableVersion").GetString()!, root.GetProperty("region").GetString()!, prices);
     }
 
-    public PriceEntry? Find(UsageEvent usage) =>
-        Prices.FirstOrDefault(p => p.Service == usage.Service && p.Meter == usage.Meter
-            && (p.Model is null || string.Equals(p.Model, usage.ModelOrAnalyzer, StringComparison.OrdinalIgnoreCase)));
+    public PriceEntry? Find(UsageEvent usage)
+    {
+        var model = ModelOf(usage);
+        return Prices.FirstOrDefault(p => p.Service == usage.Service && p.Meter == usage.Meter
+            && (p.Model is null || string.Equals(p.Model, model, StringComparison.OrdinalIgnoreCase)));
+    }
 
     private static string ReadEmbedded()
     {
@@ -170,7 +211,7 @@ public static class CostCalculator
                 var price = prices.Find(g.First());
                 var unitPrice = price?.UnitPrice ?? 0m;
                 return new CostLine(g.Key.Service, g.Key.ModelOrAnalyzer is { } m ? $"{g.Key.Meter} ({m})" : g.Key.Meter, quantity, g.Key.Unit,
-                    unitPrice, quantity * unitPrice, price?.Source ?? "missing price");
+                    unitPrice, quantity * unitPrice, price?.Source ?? DocumentCost.MissingPrice);
             })
             .OrderBy(l => l.Service).ThenBy(l => l.Meter)
             .ToList();
@@ -207,5 +248,6 @@ public static class CostCalculator
 
     /// <summary>One-line summary for the CLI and the UI badge, e.g. "$0.005 · CU layout 1 page · 0 LLM calls".</summary>
     public static string Summary(DocumentCost cost, string engineLabel) =>
-        $"${cost.CostUsd:0.000###} · {engineLabel} {cost.Pages} page{(cost.Pages == 1 ? "" : "s")} · {cost.LlmCalls} LLM call{(cost.LlmCalls == 1 ? "" : "s")}";
+        (cost.UnpricedLines > 0 ? $"unpriced ({cost.UnpricedLines} line(s) without a price; ${cost.CostUsd:0.000###} priced)" : $"${cost.CostUsd:0.000###}")
+        + $" · {engineLabel} {cost.Pages} page{(cost.Pages == 1 ? "" : "s")} · {cost.LlmCalls} LLM call{(cost.LlmCalls == 1 ? "" : "s")}";
 }

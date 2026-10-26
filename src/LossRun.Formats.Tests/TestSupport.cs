@@ -25,6 +25,9 @@ internal static class Graphs
 
     public static DocumentGraph Csv() => Sheet("lossrun-export.csv", FileKind.Csv, "doc-csv");
 
+    /// <summary>Brief 23: a run with a census-only (report-only) claim and a general-liability row, in the seen CSV format.</summary>
+    public static DocumentGraph MixedLinesCsv() => Sheet("lossrun-mixed-lines.csv", FileKind.Csv, "doc-mixed");
+
     public static CarrierFormat Spec(string formatId) => FormatJson.Parse(System.IO.File.ReadAllText(File("formats", formatId, "1.json")));
 
     public static DocumentGraph Copy(DocumentGraph graph) =>

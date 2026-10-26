@@ -44,7 +44,7 @@ for (const theme of ["light", "dark"] as Theme[]) {
       await p.getByText("Metered cost, POC to date").waitFor();
       await p.waitForTimeout(500);
     }],
-    ["formats", "/formats", async (p) => void (await p.getByRole("grid").waitFor())],
+    ["formats", "/formats", async (p) => void (await p.getByRole("grid", { name: /Format registry/ }).waitFor())],
   ];
   for (const [name, path, ready] of screens) {
     test(`screen ${name} · ${theme}`, async ({ page }) => {
@@ -53,6 +53,13 @@ for (const theme of ["light", "dark"] as Theme[]) {
       await page.screenshot({ path: `${dir}screens/${name}-${theme}.jpg`, type: "jpeg", quality: 82 });
     });
   }
+
+  test(`screen escalations · ${theme}`, async ({ page }) => {
+    await open(page, "/escalations", { theme, role: "UWManager" });
+    await page.getByRole("button", { name: /Details of Learn attempts exhausted/ }).click();
+    await page.getByRole("region", { name: "Learn attempts exhausted" }).waitFor();
+    await page.screenshot({ path: `${dir}screens/escalations-${theme}.jpg`, type: "jpeg", quality: 82, fullPage: true });
+  });
 }
 
 test("small screens: upload at 320px, document summary at 375px", async ({ page }) => {

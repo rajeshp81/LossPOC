@@ -11,8 +11,9 @@ namespace LossRun.Evaluation;
 public sealed record ImportedFile(string File, string? Id, string? InputType, string? Carrier, int Pages, long Bytes, int? ScanDpi, string? Skipped);
 
 /// <summary>
-/// <c>lossrun eval import --in &lt;folder&gt; --out &lt;corpus&gt; [--carriers carriers.csv] [--copy|--link] [--passwords a;b]</c>
-/// (brief 14): turns a folder of real archive files into a corpus that <c>seal</c>, <c>run</c> and <c>score</c> read. The
+/// <c>lossrun eval import --in &lt;folder&gt; --out &lt;corpus&gt; [--carriers carriers.csv] [--copy]</c> (brief 14; passwords
+/// for protected files come only from the environment, <c>LOSSRUN_PASSWORDS</c>, never the command line; the files are
+/// referenced in place unless <c>--copy</c> copies them to <c>&lt;corpus&gt;/files</c>): turns a folder of real archive files into a corpus that <c>seal</c>, <c>run</c> and <c>score</c> read. The
 /// synthetic generator was the only writer of <c>manifest.json</c> until now. Per file it records a SHA-256, an input
 /// type by sniffing (native PDF, scan by DPI band, fax, XLSX/CSV, ZIP package, password-protected), pages, bytes and a
 /// carrier. The carrier comes from the carrier map (<c>file,carrier</c>; a row may name a file, a file name or a
@@ -188,7 +189,7 @@ public static class Import
         _ => InputTypes.Scan200,
     };
 
-    private static IEnumerable<(string Name, byte[] Bytes)> Unpack(byte[] zip)
+    internal static IEnumerable<(string Name, byte[] Bytes)> Unpack(byte[] zip)
     {
         using var archive = new System.IO.Compression.ZipArchive(new MemoryStream(zip), System.IO.Compression.ZipArchiveMode.Read);
         var members = new List<(string, byte[])>();
@@ -296,7 +297,7 @@ public static class Import
         var thin = manifest.Entries.GroupBy(e => (e.Carrier, e.InputType)).Where(g => g.Count() < 2).Select(g => $"{g.Key.Carrier} × {g.Key.InputType}").ToList();
         sb.AppendLine();
         sb.AppendLine(CultureInfo.InvariantCulture, $"strata with fewer than 2 files (cannot appear on both the tuning and the blind side): {(thin.Count == 0 ? "none" : string.Join("; ", thin))}");
-        var unknown = manifest.Entries.Count(e => e.Carrier == "unknown");
+        var unknown = manifest.Entries.Count(e => e.Carrier == "unknown"); // generic-guard: allow (the import's placeholder, not a carrier)
         if (unknown > 0)
         {
             sb.AppendLine(CultureInfo.InvariantCulture, $"carrier unknown for {unknown} file(s): add them to the carrier map (file,carrier) or put them in a carrier sub-folder");

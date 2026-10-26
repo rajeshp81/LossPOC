@@ -4,6 +4,8 @@
 #   -ResourceGroup and -App default to the Terraform outputs resource_group and function_app_name (infra/scripts/tf-output.ps1);
 #   the mock quote system: -App (terraform output -raw quote_mock_app_name) -Project src/LossRun.QuoteSystemMock/LossRun.QuoteSystemMock.csproj
 # One deploy per app at a time (lock file); each run builds in its own temp folder; any failure stops the script (12 Answers).
+# Brief 23 Answers 4: refuses to deploy while database changesets are pending (lossrun-db deploy --check), and after the deploy
+# a smoke upload of a synthetic fixture must reach a published tier, or the deploy is reported failed (deploy-checks.ps1).
 param(
     [string]$ResourceGroup,
     [string]$App,
@@ -13,8 +15,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "tf-output.ps1")
+. (Join-Path $PSScriptRoot "deploy-checks.ps1")
 if (-not $ResourceGroup) { $ResourceGroup = Get-TfOutput resource_group }
 if (-not $App) { $App = Get-TfOutput function_app_name }
+$apiApp = Get-TfOutput function_app_name
+Assert-DatabaseCurrent -FunctionApp $apiApp
 $root = Resolve-Path (Join-Path $PSScriptRoot "../..")
 $lockPath = Join-Path ([System.IO.Path]::GetTempPath()) "lossrun-deploy-$App.lock"
 try {
@@ -61,6 +66,7 @@ if ($LASTEXITCODE -ne 0) { throw "zip deploy failed" }
 
 az functionapp function list --resource-group $ResourceGroup --name $App --query "[].name" -o tsv
 if ($LASTEXITCODE -ne 0) { throw "function list failed" }
+Invoke-SmokeUpload -ResourceGroup $ResourceGroup -FunctionApp $apiApp
 }
 finally {
     $lock.Dispose()

@@ -33,7 +33,8 @@ public sealed record AnalyticsClaim(
     long ExpensePaidCents,
     long ExpenseReserveCents,
     long? RecoveryCents,
-    string? LastDayWorked = null);
+    string? LastDayWorked = null,
+    bool? ReportOnly = null);
 
 /// <summary>Account-level inputs the claims do not carry: exposures, dates, the valuation date.</summary>
 public sealed record AnalyticsContext(
@@ -45,7 +46,8 @@ public sealed record AnalyticsContext(
 
 /// <summary>An override that changed an input between as-reported and as-adjusted (lineage, brief 09).</summary>
 /// <param name="Field">Claim field path, e.g. <c>indemnity.paid</c>.</param>
-public sealed record OverrideRef(string Id, string ClaimId, string Field);
+/// <param name="Unrevertable">Brief 32 item 5: true when the as-reported view could not restore this override's stored old value (it shows the current one).</param>
+public sealed record OverrideRef(string Id, string ClaimId, string Field, bool? Unrevertable = null);
 
 /// <summary>What-if parameters (catalog.yaml <c>scenario</c>). The default instance is the baseline.</summary>
 public sealed record Scenario

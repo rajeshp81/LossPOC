@@ -79,7 +79,7 @@ test("Reopen for review end to end: document → reason → review → accept, w
   await page.getByRole("button", { name: "Reopen", exact: true }).click();
   await page.waitForURL(`**/reviews/${doc}`, { timeout: 30_000 });
   await page.getByRole("button", { name: "Accept extracted values" }).click();
-  await page.getByText("Accepted. The extracted values are released.").waitFor({ timeout: 30_000 });
+  await page.getByText(/^Approved as extracted\. Revision \d+\.$/).waitFor({ timeout: 30_000 }); // brief 24 step 4 status line
 
   const trail = await (await request.get(`${api}/documents/${doc}/audit`, { headers: { Authorization: auth() } })).json();
   const actions = (trail.entries as { action: string; rationale?: string }[]).map((e) => e.action);

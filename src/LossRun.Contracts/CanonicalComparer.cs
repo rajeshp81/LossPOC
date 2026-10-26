@@ -42,6 +42,13 @@ public sealed partial class CanonicalComparer
 {
     private static readonly CultureInfo Invariant = CreateCulture();
 
+    /// <summary>A comma followed by one or two digits at the end, or a comma after the last point: a decimal comma.</summary>
+    [GeneratedRegex(@"(,\d{1,2}-?$)|(\.\d*,)")]
+    private static partial Regex DecimalComma();
+
+    [GeneratedRegex(@"(?<!\d)\d{4}(?!\d)")]
+    private static partial Regex FourDigitYear();
+
     private static readonly string[] DateFormats =
     [
         "yyyy-MM-dd", "M/d/yyyy", "MM/dd/yyyy", "M/d/yy", "MM/dd/yy", "M-d-yyyy", "MM-dd-yyyy", "M-d-yy",
@@ -197,9 +204,12 @@ public sealed partial class CanonicalComparer
             return DateOnly.FromDateTime(DateTime.FromOADate(Math.Floor(serial))); // Excel 1900 date system
         }
 
-        if (DateTime.TryParse(s, Invariant, DateTimeStyles.AllowWhiteSpaces, out var any))
+        // Brief 30 item 12: the general fallback (date-times, offsets) never takes the year from the clock and never converts
+        // to the machine's time zone: a year must be printed, and the date is the one printed (offset kept, not applied).
+        if (FourDigitYear().IsMatch(s)
+            && DateTimeOffset.TryParse(s, Invariant, DateTimeStyles.AllowWhiteSpaces | DateTimeStyles.AssumeUniversal, out var any))
         {
-            return DateOnly.FromDateTime(any);
+            return DateOnly.FromDateTime(any.DateTime);
         }
 
         return null;
@@ -207,7 +217,9 @@ public sealed partial class CanonicalComparer
 
     /// <summary>
     /// Parses a printed amount: strips $, USD, commas and spaces; (1,234.00), trailing minus (1,234.00-) and a CR
-    /// suffix are negative; a lone dash means zero; blank is null (absent is not zero). Unparseable returns null.
+    /// suffix are negative; a lone dash means zero, also with a currency sign around it (Excel's Accounting zero
+    /// <c>$ -</c>, brief 30 item 5); en and em dashes are minus signs; blank is null (absent is not zero). A decimal comma
+    /// (<c>1.234,56</c>, <c>1,5</c>) is refused rather than read as thousands. Unparseable returns null.
     /// </summary>
     public static decimal? NormalizeCurrency(string? raw)
     {
@@ -235,7 +247,19 @@ public sealed partial class CanonicalComparer
             s = s[..^2];
         }
 
-        s = s.Replace("USD", "", StringComparison.OrdinalIgnoreCase).Replace("$", "").Replace(",", "").Replace(" ", "").Trim();
+        s = s.Replace("USD", "", StringComparison.OrdinalIgnoreCase).Replace("$", "").Replace(" ", "").Trim();
+        if (s is "-" or "–" or "—" or "−" or "--")
+        {
+            return 0m;
+        }
+
+        s = s.Replace('–', '-').Replace('—', '-').Replace('−', '-');
+        if (DecimalComma().IsMatch(s))
+        {
+            return null;
+        }
+
+        s = s.Replace(",", "");
         if (s.EndsWith('-'))
         {
             negative = true;

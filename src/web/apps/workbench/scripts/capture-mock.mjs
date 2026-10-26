@@ -17,11 +17,17 @@ async function get(path, binary = false) {
   return binary ? Buffer.from(await res.arrayBuffer()) : res.text();
 }
 
+/**
+ * Older stored rows can name the environment's resource group (cost lines priced before the price table's wording was made
+ * neutral; brief 24 step 7): the demo pack refuses Azure resource names, so the capture writes the neutral wording.
+ */
+const RESOURCE_GROUP = /\b[a-z0-9]+(?:-[a-z0-9]+)*-rg\b/g;
+
 /** Writes JSON text, refusing anything that looks like a tenant-qualified principal (never capture tenant ids). */
 function save(rel, text) {
   const file = join(out, rel);
   mkdirSync(join(file, ".."), { recursive: true });
-  writeFileSync(file, typeof text === "string" ? text.replace(GUID_AT_GUID, "app managed identity") : text);
+  writeFileSync(file, typeof text === "string" ? text.replace(GUID_AT_GUID, "app managed identity").replace(RESOURCE_GROUP, "the POC resource group") : text);
 }
 
 mkdirSync(out, { recursive: true });
@@ -65,7 +71,13 @@ for (const id of documents) {
   const lineage = JSON.parse(result).document.lineage ?? {};
   const pages = Math.max(1, ...Object.values(lineage).map((l) => l.page ?? 1));
   for (let p = 1; p <= pages; p++) {
-    save(`documents/${id}/pages/${p}.png`, await get(`/documents/${id}/source/pages/${p}`, true));
+    try {
+      save(`documents/${id}/pages/${p}.png`, await get(`/documents/${id}/source/pages/${p}`, true));
+    } catch (e) {
+      // A spreadsheet source has no page images (409): its lineage is sheet + cell, served by /source/sheets.
+      if (String(e.message).startsWith("409 ")) break;
+      throw e;
+    }
     save(`documents/${id}/pages/${p}.layout.json`, await get(`/documents/${id}/source/pages/${p}/layout`));
   }
 }

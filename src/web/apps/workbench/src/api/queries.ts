@@ -1,13 +1,15 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { getBlob, getJson, getText, sendJson } from "./client.ts";
 import type {
   AuditTrailView,
   ClaimsPayload,
   CostSummary,
   DocumentResult,
+  Escalation,
   FlagPushResult,
   FollowUp,
   FormatSummary,
+  LearnedAlias,
   MeView,
   PageLayout,
   QuoteContext,
@@ -52,6 +54,17 @@ export const useReviews = (state: "pending" | "decided") => useQuery({ queryKey:
 
 export const useFormats = () => useQuery({ queryKey: ["formats"], queryFn: ({ signal }) => getJson<FormatSummary[]>("/formats", signal) });
 
+/** Brief 26: the "Needs investigation" queue (UWManager and Admin). */
+export const useEscalations = (enabled: boolean) =>
+  useQuery({ queryKey: ["escalations"], queryFn: ({ signal }) => getJson<Escalation[]>("/escalations", signal), enabled });
+
+/** GET /glossary/aliases (ADR 0019): learned aliases, optionally those a format introduced or verified. */
+export const useAliases = (formatId?: string | null) =>
+  useQuery({
+    queryKey: ["aliases", formatId ?? "all"],
+    queryFn: ({ signal }) => getJson<LearnedAlias[]>(`/glossary/aliases${formatId ? `?formatId=${q(formatId)}` : ""}`, signal),
+  });
+
 export const useCosts = () => useQuery({ queryKey: ["costs"], queryFn: ({ signal }) => getJson<CostSummary>("/costs", signal) });
 
 export const useCatalogText = () => useQuery({ queryKey: ["catalog"], queryFn: ({ signal }) => getText("/catalog", signal), staleTime: Infinity });
@@ -72,15 +85,26 @@ export const useQuoteContext = (id: string | null) =>
 export const useFollowUps = (id: string | null) =>
   useQuery({ queryKey: ["follow-ups", id], queryFn: ({ signal }) => getJson<FollowUp[]>(`/quotes/${q(id!)}/follow-ups`, signal), enabled: !!id });
 
+/**
+ * Everything a review decision, an override or a reopen can change (brief 30 item 23): the review lists, the document and
+ * its audit trail, the learned aliases, and every quote-level read built from verified documents — the quote payload,
+ * the analytics claims and feature snapshots (both views), the quote list's readiness and the upload manifest. Quote
+ * keys are invalidated for every quote: the document's quote is not in the decision response.
+ */
+export const DECISION_INVALIDATES = ["reviews", "audit", "aliases", "quote-payload", "claims", "features", "quotes", "upload"] as const;
+
+export function invalidateAfterDecision(client: QueryClient, documentId: string): Promise<void> {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: ["document", documentId] }),
+    ...DECISION_INVALIDATES.map((key) => client.invalidateQueries({ queryKey: [key] })),
+  ]).then(() => undefined);
+}
+
 export function useDecide(documentId: string) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (body: ReviewDecisionRequest) => sendJson<unknown>("POST", `/reviews/${q(documentId)}/decision`, body),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: ["reviews"] });
-      void client.invalidateQueries({ queryKey: ["document", documentId] });
-      void client.invalidateQueries({ queryKey: ["audit"] });
-    },
+    onSuccess: () => void invalidateAfterDecision(client, documentId),
   });
 }
 
@@ -89,11 +113,7 @@ export function useReopen(documentId: string) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (reason: string) => sendJson<ReviewItem>("POST", `/reviews/${q(documentId)}/reopen`, { reason }),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: ["reviews"] });
-      void client.invalidateQueries({ queryKey: ["document", documentId] });
-      void client.invalidateQueries({ queryKey: ["audit"] });
-    },
+    onSuccess: () => void invalidateAfterDecision(client, documentId),
   });
 }
 

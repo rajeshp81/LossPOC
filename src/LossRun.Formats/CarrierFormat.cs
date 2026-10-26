@@ -10,13 +10,29 @@ namespace LossRun.Formats;
 
 public sealed class CarrierFormat
 {
-    /// <summary>Written by this code. 0.2.0 adds the <c>learning</c> record; 0.1.0 specs (hand-written) still load.</summary>
-    public const string SpecVersion = "carrier-format-0.2.0";
+    /// <summary>
+    /// Written by this code. 0.2.0 adds the <c>learning</c> record; 0.3.0 (ADR 0016/0017) adds <c>tableLocator.rowShape</c>,
+    /// <c>periods.kind</c> and <c>periods.noLossesPattern</c>; 0.4.0 (ADR 0018) adds <c>tableLocator.records</c> (multi-line
+    /// claim records), column-map <c>line</c> / <c>under</c> / <c>part</c> / <c>partPattern</c> / <c>components</c>,
+    /// <c>claimStatusRule</c> and the <c>labelNext</c> locator; 0.5.0 (brief 19 Answers 1–2) replaces <c>claimStatusRule</c> with
+    /// <c>statusFrom</c> and adds <c>absentComponents</c>. Older specs still load.
+    /// </summary>
+    public const string SpecVersion = "carrier-format-0.5.0";
 
     public string SpecSchema { get; set; } = SpecVersion;
     public string FormatId { get; set; } = "";
     public int Version { get; set; }
     public string CarrierName { get; set; } = "";
+
+    /// <summary>
+    /// Brief 35 Answers 2: the carrier's other legal names, added by a reviewer who answered "same carrier" in a review
+    /// (<c>formatChanges carrierNames.add</c>). One carrier group prints several ("X Indemnity Co", "X Casualty Insurance Co").
+    /// </summary>
+    public List<string> CarrierNames { get; set; } = [];
+
+    /// <summary>The learned carrier name and every added one.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IEnumerable<string> KnownCarrierNames => new[] { CarrierName }.Concat(CarrierNames).Where(n => !string.IsNullOrWhiteSpace(n));
 
     /// <summary><c>pdf</c> (PDF and image pages through CU) or <c>spreadsheet</c> (native XLS/XLSX/CSV).</summary>
     public string FileKind { get; set; } = "";
@@ -46,6 +62,17 @@ public sealed class CarrierFormat
     public PeriodSpec Periods { get; set; } = new();
     public List<DocumentFieldSpec> DocumentFields { get; set; } = [];
     public List<DerivedRule> DerivedRules { get; set; } = [];
+
+    /// <summary>
+    /// How a claim's status is read when the run prints none (brief 19 Answers 2; per format, never assumed):
+    /// <c>closeDate</c> — closed when a close date is printed, open otherwise, kept only when the learn loop verified it
+    /// against printed open/closed counts; <c>unknown</c> — status <c>unknown</c> on every claim (R-30 flags it).
+    /// Null: status only from a mapped column.
+    /// </summary>
+    public string? StatusFrom { get; set; }
+
+    /// <summary>Loss components the run prints no column for (brief 19 Answers 1): e.g. ["medical"].</summary>
+    public List<string> AbsentComponents { get; set; } = [];
     public PeriodBoundaries PeriodBoundaries { get; set; } = new();
     public ValidationSpec Validation { get; set; } = new();
 
@@ -127,6 +154,51 @@ public sealed class TableLocator
 
     public List<RowKindRule> RowKinds { get; set; } = [];
     public LineFallback? LineFallback { get; set; }
+
+    /// <summary>
+    /// <c>claims</c> (default): each data row is a claim. <c>periodSummary</c> (ADR 0017): each data row is a period of a
+    /// summary-only run (fiscal, report or policy year); money and count columns are its printed subtotals.
+    /// </summary>
+    public string RowShape { get; set; } = "claims";
+
+    /// <summary>ADR 0018: claim records printed on more than one line; null when every claim is one row.</summary>
+    public RecordSpec? Records { get; set; }
+}
+
+/// <summary>
+/// ADR 0018 (P2): a claim record spanning several printed lines.
+/// <c>rows</c>: a row with a value under <see cref="KeySource"/> opens a record; the rows after it without one (up to
+/// <see cref="MaxLines"/>, a total row or the next key row) are its lines 1, 2, …, read by column-map entries with
+/// <c>line</c> (and <c>under</c>: the line-0 header the value sits under).
+/// <c>lines</c>: each claim row owns the loose lines printed after it (paragraphs and label tables outside the claim table,
+/// up to the next claim row, a total line or <see cref="MaxLines"/>); <see cref="LineFields"/> read them. A loose line a
+/// row-kind regex matches is a total row, its amounts assigned to columns by position.
+/// <c>measures</c> (brief 22 Answers 1): a claim (or total) prints one row per measure, each row labelled with its measure
+/// ("Inc:", "Pd:", "O/S:") under component columns ("Total | Claim | Medical | Expense"). A key row or a total row opens the
+/// record; the labelled rows after it are its measures. Column-map entries targeting a component without a measure
+/// (<c>claim.indemnity</c>, <c>claim.total</c>) read that component's value on each measure row.
+/// </summary>
+public sealed class RecordSpec
+{
+    public string Mode { get; set; } = "rows";
+    public string? KeySource { get; set; }
+    public int MaxLines { get; set; } = 8;
+    public List<LineFieldSpec> LineFields { get; set; } = [];
+
+    /// <summary>measures: regexes over a row's measure label; null uses the <see cref="LossRun.Contracts.MeasureLabels"/> defaults.</summary>
+    public MeasureLabels? MeasureLabels { get; set; }
+}
+
+/// <summary>A value read from a record's loose lines: the first line matching <see cref="Pattern"/>, or the line at <see cref="Offset"/>.</summary>
+public sealed class LineFieldSpec
+{
+    /// <summary>.NET regex; group <c>value</c> is the value (else the whole match).</summary>
+    public string Pattern { get; set; } = "";
+    public string Target { get; set; } = "";
+    public NormalizerSpec Normalizer { get; set; } = new();
+
+    /// <summary>0-based index of the loose line after the claim row (negative counts from the record's last line); null: any line.</summary>
+    public int? Offset { get; set; }
 }
 
 /// <summary>Classifies a non-claim row by a regex over the row's text (cells joined in column order).</summary>
@@ -169,6 +241,27 @@ public sealed class ColumnMapping
 
     /// <summary>Printed values that mean "absent" (e.g. "", "N/A"); the field stays null.</summary>
     public List<string> NullWhen { get; set; } = [];
+
+    /// <summary>ADR 0018 records: the record line the value is printed on (0 = the key line).</summary>
+    public int Line { get; set; }
+
+    /// <summary>ADR 0018 records: for <see cref="Line"/> ≥ 1, the line-0 header the value is printed under.</summary>
+    public string? Under { get; set; }
+
+    /// <summary>ADR 0018 (P3): position of the value in a stacked cell ("Claim Number" over "Claim Type"); null = the whole cell.</summary>
+    public int? Part { get; set; }
+
+    /// <summary>Regex with groups p0, p1, … splitting a stacked cell printed on one line; default: the cell's printed lines.</summary>
+    public string? PartPattern { get; set; }
+
+    /// <summary>ADR 0018 (composite headers): the components a total column names ("Total Incurred (Ind+Med)" → indemnity, medical).</summary>
+    public List<string>? Components { get; set; }
+
+    /// <summary>
+    /// Records mode <c>measures</c>: the measure this expanded entry reads (paid, reserve, incurred); set by replay when it expands
+    /// a component target (<c>claim.indemnity</c>) into one entry per measure. Never serialized.
+    /// </summary>
+    internal string? RowMeasure { get; set; }
 }
 
 public sealed class NormalizerSpec
@@ -193,6 +286,19 @@ public sealed class PeriodSpec
     public string Source { get; set; } = "blockAnchor";
     public string? Column { get; set; }
     public PeriodLookup? Lookup { get; set; }
+
+    /// <summary>What the periods are (canonical <c>periodKind</c>: policyTerm, fiscalYear, reportYear, accidentYear, calendarYear); ADR 0017.</summary>
+    public string? Kind { get; set; }
+
+    /// <summary>Regex for this carrier's per-period "no losses" statement; null uses the default (ADR 0016).</summary>
+    public string? NoLossesPattern { get; set; }
+
+    /// <summary>
+    /// Brief 30 item 20 (<c>source: column</c>): the layout prints the policy number on a group's first row only, so a row with a blank
+    /// policy cell belongs to the period above. False (the default): such a row is still attached there, but as an issue the router
+    /// sends to Review, with a <c>periodAssignment</c> lineage note.
+    /// </summary>
+    public bool FillDown { get; set; }
 }
 
 /// <summary>Spreadsheet summary table keyed by policy number: dates and printed subtotals per period.</summary>
@@ -226,7 +332,7 @@ public sealed class DocumentFieldSpec
 
 public sealed class FieldLocator
 {
-    /// <summary><c>paragraphRole</c>, <c>regex</c> (group "value"), <c>regexPresent</c>, <c>cell</c> (sheet + a1), <c>labelRight</c> (sheet + label), <c>const</c>.</summary>
+    /// <summary><c>paragraphRole</c>, <c>regex</c> (group "value"), <c>regexPresent</c>, <c>cell</c> (sheet + a1), <c>labelRight</c> (sheet + label), <c>labelNext</c> (PDF: the paragraph printed after the label paragraph; ADR 0018), <c>const</c>.</summary>
     public string Type { get; set; } = "";
     public string? Role { get; set; }
     public string? Pattern { get; set; }
@@ -384,15 +490,34 @@ public static class FormatLifecycle
             ActivatedAt = spec.Status == Shadow ? null : at,
         }, cancellationToken);
 
-    /// <summary>Underwriter approval of a shadow version ("confirm new format"); idempotent.</summary>
+    /// <summary>Underwriter approval of a shadow version ("confirm new format"); idempotent. Brief 30 item 17: a retired version is refused
+    /// (an approval never resurrects it; <see cref="UnretireAsync"/> is the explicit, audited way back).</summary>
     public static Task ApproveAsync(IFormatRegistry registry, string formatId, int version, string approvedBy, DateTimeOffset at, CancellationToken cancellationToken = default) =>
         registry.UpdateStatsAsync(formatId, stats =>
         {
             var key = version.ToString(System.Globalization.CultureInfo.InvariantCulture);
             var live = stats.Lifecycle.TryGetValue(key, out var l) ? l : stats.Lifecycle[key] = new VersionLifecycle { Status = Shadow };
+            if (live.Status == Retired)
+            {
+                throw new InvalidOperationException($"{formatId}@{version} is retired ({live.RetiredReason}); un-retire it explicitly before it can be approved.");
+            }
+
             if (live.Status != Active)
             {
                 (live.Status, live.ActivatedBy, live.ActivatedAt) = (Active, $"approval:{approvedBy}", at);
+            }
+        }, cancellationToken);
+
+    /// <summary>Brief 30 item 17: an engineer puts a retired version back in matching (active). The caller audits it; a version that is not retired is left as it is.</summary>
+    public static Task UnretireAsync(IFormatRegistry registry, string formatId, int version, string by, string reason, DateTimeOffset at,
+        CancellationToken cancellationToken = default) =>
+        registry.UpdateStatsAsync(formatId, stats =>
+        {
+            var key = version.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (stats.Lifecycle.TryGetValue(key, out var live) && live.Status == Retired)
+            {
+                (live.Status, live.ActivatedBy, live.ActivatedAt) = (Active, $"unretire:{by}", at);
+                (live.RetiredBy, live.RetiredAt, live.RetiredReason) = (null, null, $"un-retired by {by}: {reason}");
             }
         }, cancellationToken);
 

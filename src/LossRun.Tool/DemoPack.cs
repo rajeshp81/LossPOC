@@ -13,7 +13,7 @@ namespace LossRun.Tool;
 internal static partial class DemoPack
 {
     /// <summary>The client's name, the POC naming prefix and Azure service hostnames: none may ship (the bundled public-suffix list has none of these dotted forms).</summary>
-    [GeneratedRegex(@"State Fund|SCIF|lossrun-poc|\.azurewebsites\.net|\.azurestaticapps\.net|\.vault\.azure\.net|\.database\.windows\.net|\.blob\.core\.windows\.net|\.cognitiveservices\.azure\.com|\.search\.windows\.net|\.servicebus\.windows\.net", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"State Fund|SCIF|lossrun-poc|\.azurewebsites\.net|\.azurestaticapps\.net|\.vault\.azure\.net|\.database\.windows\.net|\.blob\.core\.windows\.net|\.cognitiveservices\.azure\.com|\.search\.windows\.net|\.servicebus\.windows\.net", RegexOptions.IgnoreCase)] // generic-guard: allow (the scan that keeps these names out)
     internal static partial Regex Forbidden();
 
     public static async Task<int> RunAsync(string[] args)
@@ -53,6 +53,15 @@ internal static partial class DemoPack
         {
             var text = File.ReadAllText(swaConfig);
             File.WriteAllText(swaConfig, ConnectSrc().Replace(text, "connect-src 'self';"));
+        }
+
+        // Brief 25: the quote system's loss-information page with its recorded sequence, for the Integration moment's fallback:
+        // /quote-system/loss-information.html?quote=Q-DEMO-REPLAY&replay=1
+        var quoteSystem = Path.Combine(target, "app", "quote-system");
+        Directory.CreateDirectory(quoteSystem);
+        foreach (var file in new[] { "loss-information.html", "loss-information.js", "replay.json" })
+        {
+            File.Copy(Path.Combine(root, "src", "LossRun.QuoteSystemMock", "wwwroot", file), Path.Combine(quoteSystem, file));
         }
 
         var docs = Path.Combine(target, "docs");
@@ -174,6 +183,7 @@ internal static partial class DemoPack
         | Path | What it is |
         |---|---|
         | `app/` | The workbench, built in offline mode |
+        | `app/quote-system/` | The mock quote system's loss-information page and its recording (open `/quote-system/loss-information.html?quote=Q-DEMO-REPLAY&replay=1`) |
         | `serve.mjs` | A local static server (Node built-ins only, bound to 127.0.0.1) |
         | `docs/demo-script.md` | The 25-minute demo, with exact clicks; use its *Fallback* table on this build |
         | `docs/deck-table.md` | Accuracy by input type on the synthetic corpus, with confidence intervals |

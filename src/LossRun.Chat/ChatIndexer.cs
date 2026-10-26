@@ -62,7 +62,7 @@ public sealed class ChatIndexer(IRecordStore records, IChatSearch search, Func<s
         DocumentGraph? graph;
         IEnumerable<GraphPage> pages;
         DocumentResult? result = null;
-        if (item.Status is ItemStatuses.Processed or ItemStatuses.AwaitingReview or ItemStatuses.Processing && item.Classification == "LossRun")
+        if (item.Status is ItemStatuses.Processed or ItemStatuses.AwaitingReview or ItemStatuses.Processing or ItemStatuses.Rejected && item.Classification == "LossRun")
         {
             // A loss run is indexed once its result exists (ValidateAndPersist enqueues before the upload completes).
             result = await records.GetResultAsync(item.DocumentId, cancellationToken).ConfigureAwait(false);
@@ -119,6 +119,9 @@ public sealed class ChatIndexer(IRecordStore records, IChatSearch search, Func<s
                     FormatRef = result?.FormatRef,
                     PolicyNumbers = policies,
                     ExpiresAt = workspace?.ExpiresAt,
+                    // Brief 30 item 8: a rejected loss run stays indexed (history on request) but out of the default scope. Brief 32 item 7: so does a
+                    // reopened one (superseded) until it is decided again (approved).
+                    ReviewStatus = ChatReviewStatus.Of(item.Status, result?.ReviewState),
                 });
             }
         }

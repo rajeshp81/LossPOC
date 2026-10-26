@@ -4,6 +4,8 @@ This is the governance and acceptance pack for the build side of the bake-off. T
 
 Everything here describes the POC as built and measured on synthetic data. No client document was used. Statements about production are marked as such.
 
+**Every corpus figure in the pack comes from the run the prompt gate currently holds:** the deck table, review and pre-fill rates, all-fields and insight accuracy. Today that is `docs/evaluation/results/2026-10-26-brief35-wake/corpus-v5-gpt-5.4-mini/` (brief 35 wake), artefact `f913ce4e28a5`; it superseded `2026-10-26-corpus-v5-wake/` (artefact `e0d9753d8f5b`). A new attached run means the pack is updated with it. Studies (first-seen learns, learn reliability) and the chat evals name their own folders.
+
 | # | Artefact | File | Framework it answers |
 |---|---|---|---|
 | 1 | AI-system inventory entry | `01-ai-system-inventory.md` | Colorado 10-1-1 inventory fields, NAIC Bulletin §4 |

@@ -23,7 +23,7 @@ public static class OcrHeaders
     /// </summary>
     public static bool IsScanned(DocumentGraph graph) =>
         graph.SourceFile.Kind == FileKind.Pdf && (graph.SourceFile.TextLayer is { } textLayer ? !textLayer
-            : graph.Words.Count > 0 && graph.Words.Average(w => w.Confidence) < 0.995);
+            : WordConfidence.Mean(graph.Words) is { } mean && mean < 0.995); // brief 31: no known confidence is no evidence of a scan
 
     /// <summary>
     /// Column index → source key for <paramref name="headerKeys"/> (normalized header texts): exact matches, then,

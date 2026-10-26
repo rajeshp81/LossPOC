@@ -733,7 +733,7 @@ IF NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0015-review-reopen
 GO
 
 -- changeset lossrun:0016-apply-decision-proc (changelog/0016-apply-decision-proc.sql)
-IF OBJECT_ID(N'dbo.SchemaChangeLog', N'U') IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0016-apply-decision-proc' AND Author = N'lossrun' AND FileName = N'changelog/0016-apply-decision-proc.sql') OR EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0016-apply-decision-proc' AND Author = N'lossrun' AND FileName = N'changelog/0016-apply-decision-proc.sql' AND MD5Sum <> N'f0565c59cb7d51085efc086bc7ac35a49ff60b9a53a9fc165afb020411a0b937')
+IF OBJECT_ID(N'dbo.SchemaChangeLog', N'U') IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0016-apply-decision-proc' AND Author = N'lossrun' AND FileName = N'changelog/0016-apply-decision-proc.sql') OR EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0016-apply-decision-proc' AND Author = N'lossrun' AND FileName = N'changelog/0016-apply-decision-proc.sql' AND MD5Sum <> N'e82eb63afd933bfbd5803be820fcb898403920e5c17f727db314acbf2fac6ce0')
     EXEC (N'CREATE OR ALTER PROCEDURE dbo.ApplyDecision @json nvarchar(max)
 AS
 BEGIN
@@ -744,9 +744,19 @@ BEGIN
     DECLARE @newRevision int = CAST(JSON_VALUE(@json, ''$.NewRevision'') AS int);
     DECLARE @at datetime2(3) = CAST(JSON_VALUE(@json, ''$.At'') AS datetime2(3));
     DECLARE @user nvarchar(256) = JSON_VALUE(@json, ''$.User'');
+    DECLARE @decisionKey nvarchar(64) = JSON_VALUE(@json, ''$.DecisionKey'');
     DECLARE @revision int, @quoteId nvarchar(128);
 
     BEGIN TRANSACTION;
+
+    -- Brief 30 item 6: the decision''s review.decided outbox row is keyed on its decision id; if it is stored, this decision was
+    -- applied (a retried activity) and nothing is written again: one override set, one outbox set, one revision bump.
+    IF @decisionKey IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.Outbox WITH (UPDLOCK, HOLDLOCK) WHERE Id = @decisionKey)
+    BEGIN
+        ROLLBACK TRANSACTION;
+        SELECT CAST(2 AS int) AS Value;
+        RETURN;
+    END;
 
     SELECT @revision = Revision, @quoteId = QuoteId FROM dbo.Document WITH (UPDLOCK, HOLDLOCK) WHERE Id = @documentId;
     IF @revision IS NULL OR @revision >= @newRevision
@@ -755,6 +765,16 @@ BEGIN
         SELECT CAST(0 AS int) AS Value;
         RETURN;
     END;
+
+    -- Brief 24 step 3: the quote''s revision moves with the decision, and the outbox rows carry the value it moved to.
+    DECLARE @quoteRevision int = NULL, @bumpQuote nvarchar(128) = JSON_VALUE(@json, ''$.QuoteBump.QuoteId'');
+    IF @bumpQuote IS NOT NULL
+    BEGIN
+        DECLARE @cause nvarchar(32) = JSON_VALUE(@json, ''$.QuoteBump.Cause'');
+        EXEC dbo.BumpQuoteRevision @quoteId = @bumpQuote, @at = @at, @cause = @cause, @documentId = @documentId, @documentRevision = @newRevision,
+            @revision = @quoteRevision OUTPUT;
+    END;
+    DECLARE @revisionText nvarchar(12) = CAST(@quoteRevision AS nvarchar(12));
 
     -- Overrides: ids from the sequence (one value per row; EF''s hi/lo blocks start at other values), each superseding the field''s last override.
     DECLARE @o TABLE (Ord int PRIMARY KEY, Id bigint NOT NULL, ClaimId uniqueidentifier NULL, FieldPath nvarchar(256) NOT NULL);
@@ -811,10 +831,14 @@ BEGIN
     UPDATE dbo.Document SET Revision = @newRevision, ReviewState = JSON_VALUE(@json, ''$.ReviewState''), ResultJson = JSON_QUERY(@json, ''$.Result''), UpdatedUtc = @at
     WHERE Id = @documentId;
 
-    UPDATE dbo.ReviewItem SET State = N''decided'', DecidedUtc = @at, DecisionJson = JSON_QUERY(@json, ''$.Decision'') WHERE DocumentId = @documentId;
+    -- Brief 30 item 15: a direct override on a document with a pending confirm-format review leaves that review open.
+    IF ISNULL(JSON_VALUE(@json, ''$.KeepReviewOpen''), N''false'') <> N''true''
+        UPDATE dbo.ReviewItem SET State = N''decided'', DecidedUtc = @at, DecisionJson = JSON_QUERY(@json, ''$.Decision'') WHERE DocumentId = @documentId;
 
     INSERT INTO dbo.Outbox (Id, Channel, Kind, QuoteId, Subject, PayloadJson, CreatedUtc, CreatedBy)
-    SELECT Id, Channel, Kind, QuoteId, Subject, PayloadJson, CreatedUtc, CreatedBy
+    SELECT Id, Channel, Kind, QuoteId, Subject,
+        CASE WHEN @revisionText IS NULL THEN PayloadJson ELSE REPLACE(REPLACE(PayloadJson, N''"{{quoteRevision}}"'', @revisionText), N''{{quoteRevision}}'', @revisionText) END,
+        CreatedUtc, CreatedBy
     FROM OPENJSON(@json, ''$.Outbox'') WITH (Id nvarchar(64), Channel nvarchar(16), Kind nvarchar(64), QuoteId nvarchar(128), Subject nvarchar(256),
         PayloadJson nvarchar(max), CreatedUtc datetime2(3), CreatedBy nvarchar(256));
 
@@ -826,7 +850,7 @@ BEGIN
     SELECT CAST(1 AS int) AS Value;
 END;');
 GO
-IF NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0016-apply-decision-proc' AND Author = N'lossrun' AND FileName = N'changelog/0016-apply-decision-proc.sql') INSERT INTO dbo.SchemaChangeLog (Id, Author, FileName, OrderExecuted, ExecType, MD5Sum, Description) VALUES (N'0016-apply-decision-proc', N'lossrun', N'changelog/0016-apply-decision-proc.sql', 34, N'EXECUTED', N'f0565c59cb7d51085efc086bc7ac35a49ff60b9a53a9fc165afb020411a0b937', N'sqlcmd');
+IF NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0016-apply-decision-proc' AND Author = N'lossrun' AND FileName = N'changelog/0016-apply-decision-proc.sql') INSERT INTO dbo.SchemaChangeLog (Id, Author, FileName, OrderExecuted, ExecType, MD5Sum, Description) VALUES (N'0016-apply-decision-proc', N'lossrun', N'changelog/0016-apply-decision-proc.sql', 34, N'EXECUTED', N'e82eb63afd933bfbd5803be820fcb898403920e5c17f727db314acbf2fac6ce0', N'sqlcmd');
 GO
 
 -- changeset lossrun:0016-apply-decision-grant (changelog/0016-apply-decision-proc.sql)
@@ -859,4 +883,185 @@ CREATE TABLE dbo.QuoteLabel
 WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.QuoteLabelHistory));');
 GO
 IF NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0017-quote-label' AND Author = N'lossrun' AND FileName = N'changelog/0017-quote-label.sql') INSERT INTO dbo.SchemaChangeLog (Id, Author, FileName, OrderExecuted, ExecType, MD5Sum, Description) VALUES (N'0017-quote-label', N'lossrun', N'changelog/0017-quote-label.sql', 36, N'EXECUTED', N'60326bd148a20e950893daf97aecd93b7f2ed2519945fc916e16661432ca262e', N'sqlcmd');
+GO
+
+-- changeset lossrun:0018-glossary-alias (changelog/0018-glossary-alias.sql)
+IF OBJECT_ID(N'dbo.SchemaChangeLog', N'U') IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0018-glossary-alias' AND Author = N'lossrun' AND FileName = N'changelog/0018-glossary-alias.sql')
+    EXEC (N'IF OBJECT_ID(N''dbo.GlossaryAlias'', N''U'') IS NULL
+CREATE TABLE dbo.GlossaryAlias
+(
+    Id                  nvarchar(400)  NOT NULL CONSTRAINT PK_GlossaryAlias PRIMARY KEY,
+    Header              nvarchar(256)  NOT NULL,
+    CanonicalField      nvarchar(128)  NOT NULL,
+    Status              nvarchar(16)   NOT NULL,
+    CarrierName         nvarchar(256)  NOT NULL,
+    FormatId            nvarchar(128)  NOT NULL,
+    FormatVersion       nvarchar(16)   NOT NULL,
+    FirstSeenDocumentId nvarchar(128)  NOT NULL,
+    FirstSeenUtc        datetime2(3)   NOT NULL,
+    LearnedModel        nvarchar(128)  NOT NULL,
+    LearnedModelVersion nvarchar(64)   NULL,
+    PromptVersion       nvarchar(32)   NOT NULL,
+    Confidence          float          NOT NULL,
+    TotalsTie           bit            NULL,
+    VerificationGate    nvarchar(32)   NULL,
+    ReviewedBy          nvarchar(256)  NULL,
+    ActivatedBy         nvarchar(256)  NULL,
+    ActivatedUtc        datetime2(3)   NULL,
+    ActivationReason    nvarchar(256)  NULL,
+    RetiredBy           nvarchar(256)  NULL,
+    RetiredUtc          datetime2(3)   NULL,
+    RetiredReason       nvarchar(1000) NULL,
+    RetiredAuditEventId nvarchar(64)   NULL,
+    EditedFrom          nvarchar(128)  NULL,
+    ValidFromUtc        datetime2(3)   GENERATED ALWAYS AS ROW START NOT NULL,
+    ValidToUtc          datetime2(3)   GENERATED ALWAYS AS ROW END NOT NULL,
+    PERIOD FOR SYSTEM_TIME (ValidFromUtc, ValidToUtc),
+    CONSTRAINT CK_GlossaryAlias_Status CHECK (Status IN (N''candidate'', N''active'', N''retired''))
+)
+WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.GlossaryAliasHistory));
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N''IX_GlossaryAlias_FormatId'' AND object_id = OBJECT_ID(N''dbo.GlossaryAlias''))
+    CREATE INDEX IX_GlossaryAlias_FormatId ON dbo.GlossaryAlias (FormatId);');
+GO
+IF NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0018-glossary-alias' AND Author = N'lossrun' AND FileName = N'changelog/0018-glossary-alias.sql') INSERT INTO dbo.SchemaChangeLog (Id, Author, FileName, OrderExecuted, ExecType, MD5Sum, Description) VALUES (N'0018-glossary-alias', N'lossrun', N'changelog/0018-glossary-alias.sql', 37, N'EXECUTED', N'1c5cf5685361eaaf84c06c8208e9a0f3f1fb6bfb9bc57d5b4d8d0cd8ddb428fb', N'sqlcmd');
+GO
+
+-- changeset lossrun:0018-glossary-alias-evidence (changelog/0018-glossary-alias.sql)
+IF OBJECT_ID(N'dbo.SchemaChangeLog', N'U') IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0018-glossary-alias-evidence' AND Author = N'lossrun' AND FileName = N'changelog/0018-glossary-alias.sql')
+    EXEC (N'IF OBJECT_ID(N''dbo.GlossaryAliasEvidence'', N''U'') IS NULL
+CREATE TABLE dbo.GlossaryAliasEvidence
+(
+    AliasId    nvarchar(400) NOT NULL,
+    DocumentId nvarchar(128) NOT NULL,
+    FormatRef  nvarchar(160) NOT NULL,
+    Route      nvarchar(16)  NOT NULL,
+    TotalsTie  bit           NULL,
+    AtUtc      datetime2(3)  NOT NULL,
+    CONSTRAINT PK_GlossaryAliasEvidence PRIMARY KEY NONCLUSTERED (AliasId, DocumentId)
+)
+WITH (LEDGER = ON (APPEND_ONLY = ON));');
+GO
+IF NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0018-glossary-alias-evidence' AND Author = N'lossrun' AND FileName = N'changelog/0018-glossary-alias.sql') INSERT INTO dbo.SchemaChangeLog (Id, Author, FileName, OrderExecuted, ExecType, MD5Sum, Description) VALUES (N'0018-glossary-alias-evidence', N'lossrun', N'changelog/0018-glossary-alias.sql', 38, N'EXECUTED', N'5953942293d97b101ad33f8f20e110bed5e9518531445f7bd8cad920cd31258c', N'sqlcmd');
+GO
+
+-- changeset lossrun:0019-upload-item-kept-rows (changelog/0019-upload-item-kept-rows.sql)
+IF OBJECT_ID(N'dbo.SchemaChangeLog', N'U') IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0019-upload-item-kept-rows' AND Author = N'lossrun' AND FileName = N'changelog/0019-upload-item-kept-rows.sql')
+    EXEC (N'IF COL_LENGTH(N''dbo.UploadItem'', N''KeptRowsJson'') IS NULL
+    ALTER TABLE dbo.UploadItem ADD KeptRowsJson nvarchar(max) NULL;');
+GO
+IF NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0019-upload-item-kept-rows' AND Author = N'lossrun' AND FileName = N'changelog/0019-upload-item-kept-rows.sql') INSERT INTO dbo.SchemaChangeLog (Id, Author, FileName, OrderExecuted, ExecType, MD5Sum, Description) VALUES (N'0019-upload-item-kept-rows', N'lossrun', N'changelog/0019-upload-item-kept-rows.sql', 39, N'EXECUTED', N'cbae5fb69246374b3b279070dab38cc89cb3edd08f62feeece9115f0c57f951c', N'sqlcmd');
+GO
+
+-- changeset lossrun:0020-quote-revision (changelog/0020-quote-revision.sql)
+IF OBJECT_ID(N'dbo.SchemaChangeLog', N'U') IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0020-quote-revision' AND Author = N'lossrun' AND FileName = N'changelog/0020-quote-revision.sql')
+    EXEC (N'IF OBJECT_ID(N''dbo.QuoteRevision'', N''U'') IS NULL
+CREATE TABLE dbo.QuoteRevision
+(
+    QuoteId          nvarchar(128) NOT NULL CONSTRAINT PK_QuoteRevision PRIMARY KEY,
+    Revision         int           NOT NULL,
+    ChangedUtc       datetime2(3)  NOT NULL,
+    Cause            nvarchar(32)  NOT NULL,
+    DocumentId       nvarchar(128) NULL,
+    DocumentRevision int           NULL,
+    ValidFromUtc     datetime2(3)  GENERATED ALWAYS AS ROW START NOT NULL,
+    ValidToUtc       datetime2(3)  GENERATED ALWAYS AS ROW END NOT NULL,
+    PERIOD FOR SYSTEM_TIME (ValidFromUtc, ValidToUtc)
+)
+WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.QuoteRevisionHistory));');
+GO
+IF NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0020-quote-revision' AND Author = N'lossrun' AND FileName = N'changelog/0020-quote-revision.sql') INSERT INTO dbo.SchemaChangeLog (Id, Author, FileName, OrderExecuted, ExecType, MD5Sum, Description) VALUES (N'0020-quote-revision', N'lossrun', N'changelog/0020-quote-revision.sql', 40, N'EXECUTED', N'7ffdec7a3a3e67a138e284b0427f9076b35daeacddc44e5c60cfa01eb9629c4e', N'sqlcmd');
+GO
+
+-- changeset lossrun:0020-bump-quote-revision-proc (changelog/0020-quote-revision.sql)
+IF OBJECT_ID(N'dbo.SchemaChangeLog', N'U') IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0020-bump-quote-revision-proc' AND Author = N'lossrun' AND FileName = N'changelog/0020-quote-revision.sql') OR EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0020-bump-quote-revision-proc' AND Author = N'lossrun' AND FileName = N'changelog/0020-quote-revision.sql' AND MD5Sum <> N'994146d2d01f9e6f62b7da574341a66a5f768d9603b0038ebb238e64c0204cfa')
+    EXEC (N'CREATE OR ALTER PROCEDURE dbo.BumpQuoteRevision @quoteId nvarchar(128), @at datetime2(3), @cause nvarchar(32), @documentId nvarchar(128) = NULL,
+    @documentRevision int = NULL, @revision int OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET @revision = NULL;
+    UPDATE dbo.QuoteRevision WITH (UPDLOCK, HOLDLOCK)
+    SET @revision = Revision = Revision + 1, ChangedUtc = @at, Cause = @cause, DocumentId = @documentId, DocumentRevision = @documentRevision
+    WHERE QuoteId = @quoteId;
+    IF @revision IS NULL
+    BEGIN
+        SET @revision = 1;
+        INSERT INTO dbo.QuoteRevision (QuoteId, Revision, ChangedUtc, Cause, DocumentId, DocumentRevision) VALUES (@quoteId, 1, @at, @cause, @documentId, @documentRevision);
+    END;
+END;');
+GO
+IF NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0020-bump-quote-revision-proc' AND Author = N'lossrun' AND FileName = N'changelog/0020-quote-revision.sql') INSERT INTO dbo.SchemaChangeLog (Id, Author, FileName, OrderExecuted, ExecType, MD5Sum, Description) VALUES (N'0020-bump-quote-revision-proc', N'lossrun', N'changelog/0020-quote-revision.sql', 41, N'EXECUTED', N'994146d2d01f9e6f62b7da574341a66a5f768d9603b0038ebb238e64c0204cfa', N'sqlcmd');
+GO
+
+-- changeset lossrun:0020-bump-quote-revision-grant (changelog/0020-quote-revision.sql)
+IF OBJECT_ID(N'dbo.SchemaChangeLog', N'U') IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0020-bump-quote-revision-grant' AND Author = N'lossrun' AND FileName = N'changelog/0020-quote-revision.sql')
+    EXEC (N'DECLARE @principal sysname = N''$(appPrincipalName)'';
+IF @principal <> N'''' AND CAST(SERVERPROPERTY(''EngineEdition'') AS int) = 5 AND DATABASE_PRINCIPAL_ID(@principal) IS NOT NULL
+BEGIN
+    DECLARE @sql nvarchar(max) = N''GRANT EXECUTE ON dbo.BumpQuoteRevision TO '' + QUOTENAME(@principal) + N'';'';
+    EXEC sys.sp_executesql @sql;
+END');
+GO
+IF NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0020-bump-quote-revision-grant' AND Author = N'lossrun' AND FileName = N'changelog/0020-quote-revision.sql') INSERT INTO dbo.SchemaChangeLog (Id, Author, FileName, OrderExecuted, ExecType, MD5Sum, Description) VALUES (N'0020-bump-quote-revision-grant', N'lossrun', N'changelog/0020-quote-revision.sql', 42, N'EXECUTED', N'1290450f46b07492fce9e7c3961b1d26017cc3ffc6af7dd3c34319b3b8e1881d', N'sqlcmd');
+GO
+
+-- changeset lossrun:0021-escalation (changelog/0021-escalation.sql)
+IF OBJECT_ID(N'dbo.SchemaChangeLog', N'U') IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0021-escalation' AND Author = N'lossrun' AND FileName = N'changelog/0021-escalation.sql')
+    EXEC (N'IF OBJECT_ID(N''dbo.Escalation'', N''U'') IS NULL
+CREATE TABLE dbo.Escalation
+(
+    Id                nvarchar(64)   NOT NULL CONSTRAINT PK_Escalation PRIMARY KEY,
+    ReasonCode        nvarchar(48)   NOT NULL,
+    FormatFingerprint nvarchar(128)  NOT NULL,
+    FormatRef         nvarchar(160)  NULL,
+    Carrier           nvarchar(256)  NULL,
+    DocumentIdsJson   nvarchar(max)  NOT NULL,
+    UploadIdsJson     nvarchar(max)  NOT NULL,
+    FirstSeenUtc      datetime2(3)   NOT NULL,
+    LastSeenUtc       datetime2(3)   NOT NULL,
+    Count             int            NOT NULL,
+    TraceSummaryJson  nvarchar(max)  NOT NULL,
+    Status            nvarchar(16)   NOT NULL,
+    ResolutionNote    nvarchar(2000) NULL,
+    TuningItemRef     nvarchar(64)   NULL,
+    Version           int            NOT NULL,
+    UpdatedUtc        datetime2(3)   NOT NULL,
+    UpdatedBy         nvarchar(256)  NOT NULL,
+    ValidFromUtc      datetime2(3)   GENERATED ALWAYS AS ROW START NOT NULL,
+    ValidToUtc        datetime2(3)   GENERATED ALWAYS AS ROW END NOT NULL,
+    PERIOD FOR SYSTEM_TIME (ValidFromUtc, ValidToUtc),
+    CONSTRAINT UQ_Escalation_Key UNIQUE (ReasonCode, FormatFingerprint),
+    CONSTRAINT CK_Escalation_Status CHECK (Status IN (N''new'', N''investigating'', N''resolved'', N''wont-fix''))
+)
+WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.EscalationHistory));
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N''IX_Escalation_Status'' AND object_id = OBJECT_ID(N''dbo.Escalation''))
+    CREATE INDEX IX_Escalation_Status ON dbo.Escalation (Status, LastSeenUtc);');
+GO
+IF NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0021-escalation' AND Author = N'lossrun' AND FileName = N'changelog/0021-escalation.sql') INSERT INTO dbo.SchemaChangeLog (Id, Author, FileName, OrderExecuted, ExecType, MD5Sum, Description) VALUES (N'0021-escalation', N'lossrun', N'changelog/0021-escalation.sql', 43, N'EXECUTED', N'862f4d4ddc56b1cb8fb62c8ed00dde8c1cf26d23d14c8b9d7af3024f9f58ad87', N'sqlcmd');
+GO
+
+-- changeset lossrun:0022-quote-owner (changelog/0022-quote-owner.sql)
+IF OBJECT_ID(N'dbo.SchemaChangeLog', N'U') IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0022-quote-owner' AND Author = N'lossrun' AND FileName = N'changelog/0022-quote-owner.sql')
+    EXEC (N'IF OBJECT_ID(N''dbo.QuoteOwner'', N''U'') IS NULL
+CREATE TABLE dbo.QuoteOwner
+(
+    QuoteId         nvarchar(128) NOT NULL CONSTRAINT PK_QuoteOwner PRIMARY KEY,
+    ApplicantUserId nvarchar(256) NULL,
+    CreatedUtc      datetime2(3)  NOT NULL,
+    CreatedBy       nvarchar(256) NOT NULL,
+    ValidFromUtc    datetime2(3)  GENERATED ALWAYS AS ROW START NOT NULL,
+    ValidToUtc      datetime2(3)  GENERATED ALWAYS AS ROW END NOT NULL,
+    PERIOD FOR SYSTEM_TIME (ValidFromUtc, ValidToUtc)
+)
+WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.QuoteOwnerHistory));');
+GO
+IF NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0022-quote-owner' AND Author = N'lossrun' AND FileName = N'changelog/0022-quote-owner.sql') INSERT INTO dbo.SchemaChangeLog (Id, Author, FileName, OrderExecuted, ExecType, MD5Sum, Description) VALUES (N'0022-quote-owner', N'lossrun', N'changelog/0022-quote-owner.sql', 44, N'EXECUTED', N'56d541977a5b3336e3ff7579daf676f6cd191abb78469f255ef540dc9a986fb1', N'sqlcmd');
+GO
+
+-- changeset lossrun:0023-upload-item-unnormalized (changelog/0023-upload-item-unnormalized.sql)
+IF OBJECT_ID(N'dbo.SchemaChangeLog', N'U') IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0023-upload-item-unnormalized' AND Author = N'lossrun' AND FileName = N'changelog/0023-upload-item-unnormalized.sql')
+    EXEC (N'IF COL_LENGTH(N''dbo.UploadItem'', N''UnnormalizedValues'') IS NULL
+    ALTER TABLE dbo.UploadItem ADD UnnormalizedValues int NULL;');
+GO
+IF NOT EXISTS (SELECT 1 FROM dbo.SchemaChangeLog WHERE Id = N'0023-upload-item-unnormalized' AND Author = N'lossrun' AND FileName = N'changelog/0023-upload-item-unnormalized.sql') INSERT INTO dbo.SchemaChangeLog (Id, Author, FileName, OrderExecuted, ExecType, MD5Sum, Description) VALUES (N'0023-upload-item-unnormalized', N'lossrun', N'changelog/0023-upload-item-unnormalized.sql', 45, N'EXECUTED', N'7f778eb158ffc92bab11c2aeb5ee4cbd24e4d80d862e3e3d628e3bf4cbec5531', N'sqlcmd');
 GO

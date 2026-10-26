@@ -284,3 +284,60 @@ Public evidence is thin but consistent: the one detailed production write-up (Se
 - No engineering blog from Groundspeed, Kalepa, Federato, Indico or Roots describing carrier-format caching was found; searches surfaced only marketing pages (and Roots' blog now redirects to Bevaya).
 - The MIT Sloan capstone on CogniSure (which might contain template counts/accuracy) redirected to a program landing page and could not be read.
 - No carrier (as opposed to vendor) has published a loss run ingestion architecture.
+
+## Brief 30: routing and replay safeguards
+
+- **A value that does not normalize routes to Review.** Replay drops a printed value its normalizer cannot read (an OCR'd `$1,2O0.00`, a decimal comma `0,00`). Every rule can still pass with the gap.
+  - The value is now a structured issue (`ReplayResult.Unnormalized`, with page and polygon, or sheet and cell).
+  - Any such issue turns ReplayAccepted into Review, the reason naming the field and where it was printed.
+  - The count goes into `RoutingDecision.UnnormalizedValues` and the manifest. Kept rows of another line of business are exempt for their claim type and line.
+- **Ambiguous exact keys.** Two formats can share `(identity, header)`, as two CSV exports with the same columns do. Then:
+  - the submission's carrier decides;
+  - if it names none, the embedding tier is tried among those formats;
+  - otherwise Review: "ambiguous format: A, B". A format is never picked by version across formats.
+- **Codes are checked.** The `code` normalizer checks `code-sets.json`: membership of a complete table, or width and alphabet for a partial or format-only one. It writes `codeSystem` (the field's declared WCIO table when the spec names none). Descriptive text in a code column is an issue, not a code.
+- **Blank policy cells** (`periods.source: column`). The row is attached to the period above with a `periodAssignment` lineage note, and an issue unless the spec declares `periods.fillDown: true` (schema addition, default false).
+- **Drift repairs verify on exemplars.** A delta (or the learn it escalates to) must also read the format's last accepted documents right (`learn-gate.json` `exemplars.count`, default 2). Accepted documents are recorded per format.
+- **Spec patterns are data.** Each is compiled once, culture-invariant, with a 1 s match timeout.
+- **Other replay fixes:**
+  - total rows honour `nullWhen`, and their realignment uses R-10's tolerance;
+  - a counts pattern that captures text is an issue;
+  - recovery replays with the registry glossary and skips any candidate that throws;
+  - a centroid built under another text normalization is not compared.
+
+## Where carrier knowledge lives (ADR 0026)
+
+**Meaning is global; layout is per format.**
+- **Glossary or spec?** A header-to-field mapping goes in the glossary when it is true of the words, whoever printed them, and in the format spec when it is true of one layout.
+- **When a learned mapping becomes global:** only with evidence across learned formats or a reviewer's confirmation (ADR 0019).
+- **Table-dependent meanings:** a meaning that depends on the table is a conditional alias with its condition attached.
+- **No carrier branches:** no code branches on a carrier's identity (below).
+
+## Carrier identity on replay (brief 35)
+
+- **A format knows its carrier.** That is `carrierName`, the name it was learned on, plus `carrierNames`: the carrier's other legal names, added by a reviewer and never by the learn model. A replay whose page names another carrier goes to Review with "carrier name on the page differs from the format's: …".
+- **Names compare by their core.** Normalized text with the corporate words dropped (`CarrierNames.Normalize`, shared with the blind-run alignment key: Inc, Co, Company, Corp, Insurance, Assurance, Indemnity, Casualty, Mutual, Group, a trailing "of America", The). "X Indemnity Co" and "X Insurance Company" are one carrier. "X Property Casualty Co of America" needs one reviewer answer: `formatChanges carrierNames.add` publishes a version with the name and the parent's status, and the next document that prints it replays clean.
+- **The learn gate refuses a carrier read from another party's label.** It refuses two document fields on one label, and a field read from a label the glossary gives another header-block field (brief 34 wake, c8: the insured delivered as the carrier).
+
+## Carrier-generic code (brief 20 §4)
+
+**Rule.** Carrier-specific knowledge lives in two places only:
+- the learned carrier-format specs (`src/LossRun.Formats`, the registry);
+- the glossary (`docs/evaluation/glossary.json`, and from ADR 0019 the learned aliases).
+
+Code is layout-generic. Every lint rule, auto-fix, spec-language construct, ingestion detector and classifier branch reads the spec, the document graph and the glossary, never a carrier identity. A carrier that prints differently gets a different spec, not a code branch. That keeps the next carrier, and the organisation's archive, on the same path as the bake-off carriers.
+
+**Enforced in CI.** `tools/generic-guard.sh` runs in the `sample-guard` workflow, and fails when either of these appears in `src/` outside tests, test data (`src/TestShared/`) and the synthetic corpus generator:
+- **A real carrier, TPA or pool name** from `config/carrier-names.txt`, in code, comments or strings. Names are whole-word matched, case-insensitive unless the entry is marked `cs:`. The list is maintained from the glossary's sources and carrier provenance, the real samples' carrier labels, and the vendor research.
+- **A condition on a carrier identity:** a carrier value compared with a string literal, `Equals` / `StartsWith` / `Contains` with a literal, or a `switch` over a carrier value.
+
+A line may carry `generic-guard: allow (<reason>)` only when it is a scan for the names themselves, or a placeholder value such as an import's "unknown". Real samples are referred to in code comments by brief and category ("a real sample, brief 17"), never by name.
+
+## Learned glossary aliases (brief 21, ADR 0019)
+
+The glossary grows the way formats do, through verified learns, without code changes.
+- **Candidate.** A header a verified learn mapped that the seed does not resolve. It is never used.
+- **Active.** It resolves like a hand alias, after the seed. It gets there when a reviewer confirms its format, or when it has verified on 5 documents across 3 learned formats (`config/alias-policy.json`; a hand-spec replay counts toward documents, never toward formats).
+- **Retired.** A correction of a value read through it, or a rejection, retires it.
+
+**Where they live:** `dbo.GlossaryAlias` and `dbo.GlossaryAliasEvidence` (or the registry sidecar). `lossrun glossary export` writes them for review. An alias moves into `glossary.json` only by a pull request (`docs/operations/tuning-loop.md`).

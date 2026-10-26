@@ -90,6 +90,21 @@ public sealed record RuleDefinition(
     string Source,
     string? CaNote);
 
+/// <summary>A quote-level catalog rule (brief 24 step 2): today only R-33, the fields a quote needs.</summary>
+public sealed record QuoteRuleDefinition(string Id, string Status, string Name, RuleSeverity Severity, IReadOnlyList<RequiredField> RequiredFields, string Message, string Source);
+
+/// <summary>
+/// One R-33 field (a lineage path; <c>[*]</c> = every period or claim), optionally not required under a named condition
+/// the catalog describes (brief 24 Answers 1).
+/// </summary>
+public sealed record RequiredField(string Path, string? Unless = null)
+{
+    /// <summary>A period of a document without claim rows that is summary-only and prints its own year or range (ADR 0017).</summary>
+    public const string SummaryOnlyLabelledPeriod = "summaryOnlyLabelledPeriod";
+
+    public static readonly IReadOnlySet<string> KnownConditions = new HashSet<string>(StringComparer.Ordinal) { SummaryOnlyLabelledPeriod };
+}
+
 public sealed record ForEachDimension(string Var, IReadOnlyList<string> Values);
 
 public sealed record SeverityOverride(Expr When, RuleSeverity Severity, string? Reason);

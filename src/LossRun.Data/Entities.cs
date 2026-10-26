@@ -43,6 +43,12 @@ public sealed class UploadItemRow
     public int? ClaimCount { get; set; }
     public decimal? CostUsd { get; set; }
     public string? ReviewKind { get; set; }
+
+    /// <summary>Brief 23 §2: the item's kept rows (other lines of business) as JSON; changeset 0019.</summary>
+    public string? KeptRowsJson { get; set; }
+
+    /// <summary>Brief 30 item 4: printed values replay could not normalize; changeset 0023.</summary>
+    public int? UnnormalizedValues { get; set; }
 }
 
 public sealed class DocumentRow
@@ -354,6 +360,28 @@ public sealed class QuoteContextRow
     public string UpdatedBy { get; set; } = "";
 }
 
+/// <summary>dbo.Escalation (changeset 0021, brief 26): one engineering case per (reason, fingerprint); system-versioned.</summary>
+public sealed class EscalationRow
+{
+    public string Id { get; set; } = "";
+    public string ReasonCode { get; set; } = "";
+    public string FormatFingerprint { get; set; } = "";
+    public string? FormatRef { get; set; }
+    public string? Carrier { get; set; }
+    public string DocumentIdsJson { get; set; } = "[]";
+    public string UploadIdsJson { get; set; } = "[]";
+    public DateTime FirstSeenUtc { get; set; }
+    public DateTime LastSeenUtc { get; set; }
+    public int Count { get; set; }
+    public string TraceSummaryJson { get; set; } = "{}";
+    public string Status { get; set; } = "";
+    public string? ResolutionNote { get; set; }
+    public string? TuningItemRef { get; set; }
+    public int Version { get; set; }
+    public DateTime UpdatedUtc { get; set; }
+    public string UpdatedBy { get; set; } = "";
+}
+
 /// <summary>dbo.QuoteLabel (changeset 0017): a quote's display name and retired flag; system-versioned.</summary>
 public sealed class QuoteLabelRow
 {
@@ -363,6 +391,15 @@ public sealed class QuoteLabelRow
     public string? RetiredBy { get; set; }
     public DateTime UpdatedUtc { get; set; }
     public string UpdatedBy { get; set; } = "";
+}
+
+/// <summary>dbo.QuoteOwner (changeset 0022, brief 30 item 1): the Applicant who created a quote, null for an underwriter-created one; insert-if-absent.</summary>
+public sealed class QuoteOwnerRow
+{
+    public string QuoteId { get; set; } = "";
+    public string? ApplicantUserId { get; set; }
+    public DateTime CreatedUtc { get; set; }
+    public string CreatedBy { get; set; } = "";
 }
 
 /// <summary>dbo.vAuditTrail (changeset 0008): audit events joined to the ledger transaction that committed them.</summary>
@@ -433,4 +470,44 @@ public sealed class ScopedDocumentRow
     public string? WorkspaceId { get; set; }
     public int Revision { get; set; }
     public string? FileName { get; set; }
+}
+
+/// <summary>dbo.GlossaryAlias (changeset 0018, ADR 0019): a learned glossary alias and its lifecycle; system-versioned.</summary>
+public sealed class GlossaryAliasRow
+{
+    public string Id { get; set; } = "";
+    public string Header { get; set; } = "";
+    public string CanonicalField { get; set; } = "";
+    public string Status { get; set; } = "";
+    public string CarrierName { get; set; } = "";
+    public string FormatId { get; set; } = "";
+    public string FormatVersion { get; set; } = "";
+    public string FirstSeenDocumentId { get; set; } = "";
+    public DateTime FirstSeenUtc { get; set; }
+    public string LearnedModel { get; set; } = "";
+    public string? LearnedModelVersion { get; set; }
+    public string PromptVersion { get; set; } = "";
+    public double Confidence { get; set; }
+    public bool? TotalsTie { get; set; }
+    public string? VerificationGate { get; set; }
+    public string? ReviewedBy { get; set; }
+    public string? ActivatedBy { get; set; }
+    public DateTime? ActivatedUtc { get; set; }
+    public string? ActivationReason { get; set; }
+    public string? RetiredBy { get; set; }
+    public DateTime? RetiredUtc { get; set; }
+    public string? RetiredReason { get; set; }
+    public string? RetiredAuditEventId { get; set; }
+    public string? EditedFrom { get; set; }
+}
+
+/// <summary>dbo.GlossaryAliasEvidence (changeset 0018): one verification of an alias; append-only ledger.</summary>
+public sealed class GlossaryAliasEvidenceRow
+{
+    public string AliasId { get; set; } = "";
+    public string DocumentId { get; set; } = "";
+    public string FormatRef { get; set; } = "";
+    public string Route { get; set; } = "";
+    public bool? TotalsTie { get; set; }
+    public DateTime AtUtc { get; set; }
 }

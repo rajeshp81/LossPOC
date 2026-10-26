@@ -3,7 +3,7 @@
   "$id": "https://lossrun-poc/schemas/canonical-schema.json",
   "title": "LossRunDocument",
   "description": "Canonical workers' compensation loss run: one document (one carrier/TPA run at one valuation date) -> policy periods -> claims, plus printed subtotals and grand totals. Values only; per-value lineage is keyed by field path in `lineage`. Source: docs/evaluation/evaluation-and-wc-domain.md B1 (schema + aliases), B2 (enumerations), B4 (totals used by reconciliation rules).",
-  "schemaVersion": "0.4.0",
+  "schemaVersion": "0.10.0",
   "type": "object",
   "required": ["schemaVersion", "documentId", "noLossesStatement", "policyPeriods"],
   "additionalProperties": false,
@@ -73,6 +73,15 @@
       "unit": "date",
       "aliasesRef": "glossary.json#/fields/document.valuationDate"
     },
+    "valuationDateSource": {
+      "description": "Brief 23 Answers 2: where the valuation date comes from: printed on the run, or stated by the submitter because the run prints none (lineage extractor context). R-32 flags submission; the quote payload and the pricing memo state it.",
+      "type": ["string", "null"],
+      "enum": ["printed", "submission", null],
+      "nullable": true,
+      "piiLevel": "none",
+      "unit": "enum",
+      "aliasesRef": null
+    },
     "reportRunDate": {
       "description": "Date the report was produced/printed, when different from the valuation date.",
       "type": ["string", "null"],
@@ -89,6 +98,32 @@
       "piiLevel": "none",
       "unit": "flag",
       "aliasesRef": "glossary.json#/fields/document.noLossesStatement"
+    },
+    "unattributedNoLossesStatement": {
+      "description": "A 'no losses' statement was printed but could not be tied to a policy period: every period lists claims (ADR 0016 as amended in ADR 0018). Flagged by R-28; it usually means a period heading was not read.",
+      "type": "boolean",
+      "default": false,
+      "nullable": false,
+      "piiLevel": "none",
+      "unit": "flag",
+      "aliasesRef": null
+    },
+    "componentPresence": {
+      "description": "Loss components the run does not print at all (brief 19 Answers 1; ADR 0018 amendment): e.g. medical { present: false } for a carrier whose loss run has no medical column. Not zero and not null: the source does not report it. The learn gate does not require an absent component; analytics marks metrics that use it as computed without it. Null when every component is printed or unknown.",
+      "anyOf": [{ "$ref": "#/$defs/ComponentPresence" }, { "type": "null" }],
+      "nullable": true,
+      "piiLevel": "none",
+      "unit": "composite",
+      "aliasesRef": null
+    },
+    "totalComposition": {
+      "description": "What the printed total columns sum (ADR 0018): `allComponents` (indemnity + medical + expense; R-20) or `indemnityMedical` (a total headed e.g. 'Total Incurred (Ind+Med)' beside separate expense columns; R-29). Null when the format names no composition, read as allComponents.",
+      "type": ["string", "null"],
+      "enum": ["allComponents", "indemnityMedical", null],
+      "nullable": true,
+      "piiLevel": "none",
+      "unit": "enum",
+      "aliasesRef": null
     },
     "expenseTreatment": {
       "description": "How the run treats expense/ALAE, set from the carrier format spec (brief 05): `separate` (own columns), `mergedIntoMedical` (folded into medical), `excluded` (not on the run), `unknown`. Drives R-20 severity and like-for-like metrics.",
@@ -168,8 +203,34 @@
           "unit": "date",
           "aliasesRef": "glossary.json#/fields/period.expirationDate"
         },
+        "periodKind": {
+          "description": "What the period is (ADR 0017): `policyTerm` for a policy term (the default reading of a loss run), or the year a summary row reports by -- `fiscalYear`, `reportYear`, `accidentYear`, `calendarYear`. Null when not printed or not determinable.",
+          "type": ["string", "null"],
+          "enum": ["policyTerm", "fiscalYear", "reportYear", "accidentYear", "calendarYear", null],
+          "nullable": true,
+          "piiLevel": "none",
+          "unit": "enum",
+          "aliasesRef": null
+        },
+        "periodLabel": {
+          "description": "The period's printed label when it is not a policy number or a date range (e.g. a fiscal or report year as printed; ADR 0017).",
+          "type": ["string", "null"],
+          "nullable": true,
+          "piiLevel": "none",
+          "unit": "text",
+          "aliasesRef": "glossary.json#/fields/period.periodLabel"
+        },
+        "noLossesStatement": {
+          "description": "True when this period prints an explicit 'no claims' / 'no losses' statement (ADR 0016). R-14 then requires zero claim rows for the period; a period with zero rows and no statement is flagged by R-27.",
+          "type": "boolean",
+          "default": false,
+          "nullable": false,
+          "piiLevel": "none",
+          "unit": "flag",
+          "aliasesRef": "glossary.json#/fields/document.noLossesStatement"
+        },
         "detailLevel": {
-          "description": "`claims` when the run lists claim rows for this term; `summaryOnly` when it prints only totals/counts (research B1 layout archetype 3). Reconciliation rules R-10/R-11 are not applicable to summary-only terms.",
+          "description": "`claims` when the run lists claim rows for this term, or prints a no-losses statement for it (ADR 0016); `summaryOnly` when it prints only totals/counts (research B1 layout archetype 3; ADR 0017: a summary-only loss run is a document whose periods are all summary-only). Reconciliation rules R-10/R-11 are not applicable to summary-only terms.",
           "type": "string",
           "enum": ["claims", "summaryOnly"],
           "default": "claims",
@@ -184,6 +245,15 @@
           "items": { "$ref": "#/$defs/Claim" },
           "nullable": false,
           "piiLevel": "none",
+          "unit": "collection",
+          "aliasesRef": null
+        },
+        "keptRows": {
+          "description": "Brief 23 §2 (ADR 0020 amendment): rows of another line of business printed under this term (a line or claim-type code naming auto, general liability, …). Kept, not extracted: listed with keptReason, counted, never in claims, metrics or the quote payload. R-10/R-11 tie the claims plus these rows to a printed subtotal that covers every line.",
+          "type": ["array", "null"],
+          "items": { "$ref": "#/$defs/Claim" },
+          "nullable": true,
+          "piiLevel": "medium",
           "unit": "collection",
           "aliasesRef": null
         },
@@ -255,9 +325,9 @@
           "aliasesRef": "glossary.json#/fields/claim.lastDayWorked"
         },
         "status": {
-          "description": "Canonical claim status. Reopened counts as open for open/closed counts.",
+          "description": "Canonical claim status. Reopened counts as open for open/closed counts. `unknown` (brief 19 Answers 2): the format prints no status and its close dates were not verified as a status convention; neither open nor closed, flagged by R-30.",
           "type": ["string", "null"],
-          "enum": ["open", "closed", "reopened", null],
+          "enum": ["open", "closed", "reopened", "unknown", null],
           "nullable": true,
           "piiLevel": "none",
           "unit": "enum",
@@ -343,6 +413,22 @@
           "piiLevel": "none",
           "unit": "flag",
           "aliasesRef": "glossary.json#/fields/claim.litigationFlag"
+        },
+        "reportOnly": {
+          "description": "Recorded for reporting only, without financials (brief 22 Answers 4): a census-only status (Travelers 'X') or an incident indicator. Status says whether the claim is open; this flag says whether it carries amounts. Claim counts report both totals (with and without report-only claims).",
+          "type": ["boolean", "null"],
+          "nullable": true,
+          "piiLevel": "none",
+          "unit": "flag",
+          "aliasesRef": "glossary.json#/fields/claim.reportOnly"
+        },
+        "keptReason": {
+          "description": "Brief 23 §2: on a row in a period's keptRows only, why it was kept, not extracted ('line of business: auto (claim-type code \"PP\")').",
+          "type": ["string", "null"],
+          "nullable": true,
+          "piiLevel": "none",
+          "unit": "text",
+          "aliasesRef": null
         },
         "jurisdictionState": {
           "description": "Claim jurisdiction (2-letter USPS state); falls back to the document jurisdiction when null.",
@@ -542,13 +628,51 @@
           "aliasesRef": "glossary.json#/fields/claim.total"
         },
         "recoverySubrogation": {
-          "description": "Total recoveries.",
+          "description": "Subrogation recoveries (the recovery kind claim rows carry; ADR 0017 keeps it here and adds the other kinds under `recoveries`).",
           "type": ["number", "null"],
           "nullable": true,
           "piiLevel": "none",
           "unit": "USD",
           "aliasesRef": "glossary.json#/fields/claim.recoverySubrogation"
+        },
+        "recoveries": {
+          "description": "Recoveries other than subrogation, by kind, as a summary or total row prints them (ADR 0017; P5). Recovery columns not modelled here are listed in glossary.json `ignoredHeaders`.",
+          "anyOf": [{ "$ref": "#/$defs/RecoveryAmounts" }, { "type": "null" }],
+          "nullable": true,
+          "piiLevel": "none",
+          "unit": "USD",
+          "aliasesRef": "{prefix}.recoveries"
         }
+      }
+    },
+    "ComponentPresence": {
+      "description": "Per loss component: { present: false } when the run prints no column for it (brief 19 Answers 1). A component not listed is printed or unknown.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "indemnity": { "description": "Indemnity presence.", "anyOf": [{ "$ref": "#/$defs/Presence" }, { "type": "null" }], "nullable": true, "piiLevel": "none", "unit": "composite", "aliasesRef": null },
+        "medical": { "description": "Medical presence.", "anyOf": [{ "$ref": "#/$defs/Presence" }, { "type": "null" }], "nullable": true, "piiLevel": "none", "unit": "composite", "aliasesRef": null },
+        "expense": { "description": "Expense presence.", "anyOf": [{ "$ref": "#/$defs/Presence" }, { "type": "null" }], "nullable": true, "piiLevel": "none", "unit": "composite", "aliasesRef": null }
+      }
+    },
+    "Presence": {
+      "description": "Whether the source reports a component.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["present"],
+      "properties": {
+        "present": { "description": "False: the run prints no column for the component.", "type": "boolean", "nullable": false, "piiLevel": "none", "unit": "flag", "aliasesRef": null }
+      }
+    },
+    "RecoveryAmounts": {
+      "description": "Recovery amounts by kind (ADR 0017). Subrogation is `recoverySubrogation` on the owning totals or claim.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "deductible": { "description": "Deductible recoveries.", "type": ["number", "null"], "nullable": true, "piiLevel": "none", "unit": "USD", "aliasesRef": "glossary.json#/fields/period.subtotals.recoveries.deductible" },
+        "reinsurance": { "description": "Reinsurance / excess insurance recoveries.", "type": ["number", "null"], "nullable": true, "piiLevel": "none", "unit": "USD", "aliasesRef": "glossary.json#/fields/period.subtotals.recoveries.reinsurance" },
+        "sif": { "description": "Second-injury / subsequent-injury fund recoveries.", "type": ["number", "null"], "nullable": true, "piiLevel": "none", "unit": "USD", "aliasesRef": "glossary.json#/fields/period.subtotals.recoveries.sif" },
+        "other": { "description": "Other recoveries the run prints as a separate column.", "type": ["number", "null"], "nullable": true, "piiLevel": "none", "unit": "USD", "aliasesRef": "glossary.json#/fields/period.subtotals.recoveries.other" }
       }
     },
     "LineageRecord": {
@@ -568,7 +692,9 @@
         "formatVersion": { "description": "CarrierFormat version used.", "type": ["string", "null"], "nullable": true, "piiLevel": "none", "unit": "id", "aliasesRef": null },
         "model": { "description": "Model deployment name when a model produced or mapped the value; null for deterministic replay.", "type": ["string", "null"], "nullable": true, "piiLevel": "none", "unit": "id", "aliasesRef": null },
         "promptVersion": { "description": "Prompt/spec version when a model was involved.", "type": ["string", "null"], "nullable": true, "piiLevel": "none", "unit": "id", "aliasesRef": null },
-        "confidence": { "description": "Confidence 0..1 (extraction or mapping).", "type": ["number", "null"], "minimum": 0, "maximum": 1, "nullable": true, "piiLevel": "none", "unit": "ratio", "aliasesRef": null }
+        "confidence": { "description": "Confidence 0..1 (extraction or mapping).", "type": ["number", "null"], "minimum": 0, "maximum": 1, "nullable": true, "piiLevel": "none", "unit": "ratio", "aliasesRef": null },
+        "part": { "description": "For a value read from a stacked cell (two fields printed in one cell, ADR 0018): its 0-based position in the cell. Null for a whole cell.", "type": ["integer", "null"], "minimum": 0, "nullable": true, "piiLevel": "none", "unit": "count", "aliasesRef": null },
+        "repair": { "description": "A repair replay applied to the printed text, which sourceText keeps as printed (brief 31 Answers 1): ocrRepair: l→I for a scanned Title-Case name whose first capital I OCR read as l. Null when the value is the printed text.", "type": ["string", "null"], "nullable": true, "piiLevel": "none", "unit": "text", "aliasesRef": null }
       }
     }
   }

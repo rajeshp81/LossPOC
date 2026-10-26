@@ -1,7 +1,7 @@
 --liquibase formatted sql
 
 --changeset lossrun:0016-apply-decision-proc runOnChange:true splitStatements:false
---comment: Brief 13 (12b Answers 1): a review decision or direct override in one round trip. The app computes every row (overrides, audit events, changed claims, rule outcomes, the review.decided outbox row) and sends them as one JSON document; this procedure locks the document row, checks the revision, writes them in one transaction (one history version per touched claim, as before), and invalidates the quote's feature snapshots after the commit (housekeeping: snapshots key on document revisions). Returns 1 when applied, 0 when the document is missing or another decision already took this revision. CREATE OR ALTER + runOnChange: rerunnable.
+--comment: Brief 13 (12b Answers 1): a review decision or direct override in one round trip. The app computes every row (overrides, audit events, changed claims, rule outcomes, the review.decided outbox row) and sends them as one JSON document; this procedure locks the document row, checks the revision, writes them in one transaction (one history version per touched claim, as before), and invalidates the quote's feature snapshots after the commit (housekeeping: snapshots key on document revisions). Brief 24 step 3 (ADR 0024): with a QuoteBump it also bumps dbo.QuoteRevision (dbo.BumpQuoteRevision, changeset 0020) and writes the new revision into the outbox rows ({{quoteRevision}}), in the same transaction. Returns 1 when applied, 0 when the document is missing or another decision already took this revision, 2 when this decision (DecisionKey: its keyed review.decided outbox row, brief 30 item 6) was already applied. CREATE OR ALTER + runOnChange: rerunnable.
 CREATE OR ALTER PROCEDURE dbo.ApplyDecision @json nvarchar(max)
 AS
 BEGIN
@@ -12,17 +12,38 @@ BEGIN
     DECLARE @newRevision int = CAST(JSON_VALUE(@json, '$.NewRevision') AS int);
     DECLARE @at datetime2(3) = CAST(JSON_VALUE(@json, '$.At') AS datetime2(3));
     DECLARE @user nvarchar(256) = JSON_VALUE(@json, '$.User');
+    DECLARE @decisionKey nvarchar(64) = JSON_VALUE(@json, '$.DecisionKey');
     DECLARE @revision int, @quoteId nvarchar(128);
 
     BEGIN TRANSACTION;
 
+    -- Brief 30 item 6: the decision's review.decided outbox row is keyed on its decision id; if it is stored, this decision was
+    -- applied (a retried activity) and nothing is written again: one override set, one outbox set, one revision bump.
+    IF @decisionKey IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.Outbox WITH (UPDLOCK, HOLDLOCK) WHERE Id = @decisionKey)
+    BEGIN
+        ROLLBACK TRANSACTION;
+        SELECT CAST(2 AS int) AS Value;
+        RETURN;
+    END;
+
     SELECT @revision = Revision, @quoteId = QuoteId FROM dbo.Document WITH (UPDLOCK, HOLDLOCK) WHERE Id = @documentId;
+    -- Retry rule (brief 32): a stored revision is this decision's only through its own keyed review.decided row above; any other decision's is a conflict, never a resume — do not relax this.
     IF @revision IS NULL OR @revision >= @newRevision
     BEGIN
         ROLLBACK TRANSACTION;
         SELECT CAST(0 AS int) AS Value;
         RETURN;
     END;
+
+    -- Brief 24 step 3: the quote's revision moves with the decision, and the outbox rows carry the value it moved to.
+    DECLARE @quoteRevision int = NULL, @bumpQuote nvarchar(128) = JSON_VALUE(@json, '$.QuoteBump.QuoteId');
+    IF @bumpQuote IS NOT NULL
+    BEGIN
+        DECLARE @cause nvarchar(32) = JSON_VALUE(@json, '$.QuoteBump.Cause');
+        EXEC dbo.BumpQuoteRevision @quoteId = @bumpQuote, @at = @at, @cause = @cause, @documentId = @documentId, @documentRevision = @newRevision,
+            @revision = @quoteRevision OUTPUT;
+    END;
+    DECLARE @revisionText nvarchar(12) = CAST(@quoteRevision AS nvarchar(12));
 
     -- Overrides: ids from the sequence (one value per row; EF's hi/lo blocks start at other values), each superseding the field's last override.
     DECLARE @o TABLE (Ord int PRIMARY KEY, Id bigint NOT NULL, ClaimId uniqueidentifier NULL, FieldPath nvarchar(256) NOT NULL);
@@ -79,10 +100,14 @@ BEGIN
     UPDATE dbo.Document SET Revision = @newRevision, ReviewState = JSON_VALUE(@json, '$.ReviewState'), ResultJson = JSON_QUERY(@json, '$.Result'), UpdatedUtc = @at
     WHERE Id = @documentId;
 
-    UPDATE dbo.ReviewItem SET State = N'decided', DecidedUtc = @at, DecisionJson = JSON_QUERY(@json, '$.Decision') WHERE DocumentId = @documentId;
+    -- Brief 30 item 15: a direct override on a document with a pending confirm-format review leaves that review open.
+    IF ISNULL(JSON_VALUE(@json, '$.KeepReviewOpen'), N'false') <> N'true'
+        UPDATE dbo.ReviewItem SET State = N'decided', DecidedUtc = @at, DecisionJson = JSON_QUERY(@json, '$.Decision') WHERE DocumentId = @documentId;
 
     INSERT INTO dbo.Outbox (Id, Channel, Kind, QuoteId, Subject, PayloadJson, CreatedUtc, CreatedBy)
-    SELECT Id, Channel, Kind, QuoteId, Subject, PayloadJson, CreatedUtc, CreatedBy
+    SELECT Id, Channel, Kind, QuoteId, Subject,
+        CASE WHEN @revisionText IS NULL THEN PayloadJson ELSE REPLACE(REPLACE(PayloadJson, N'"{{quoteRevision}}"', @revisionText), N'{{quoteRevision}}', @revisionText) END,
+        CreatedUtc, CreatedBy
     FROM OPENJSON(@json, '$.Outbox') WITH (Id nvarchar(64), Channel nvarchar(16), Kind nvarchar(64), QuoteId nvarchar(128), Subject nvarchar(256),
         PayloadJson nvarchar(max), CreatedUtc datetime2(3), CreatedBy nvarchar(256));
 

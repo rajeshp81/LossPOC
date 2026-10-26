@@ -72,7 +72,7 @@ public class ChangelogTests
 [Collection("sql")]
 public class DeployTests(SqlFixture sql, ITestOutputHelper output)
 {
-    [DockerFact]
+    [SqlFact]
     public async Task Deploying_twice_applies_nothing_the_second_time_and_validate_passes()
     {
         var connection = await sql.DatabaseAsync("deploy_twice", deploy: false);
@@ -90,7 +90,7 @@ public class DeployTests(SqlFixture sql, ITestOutputHelper output)
         Assert.DoesNotContain(plan, s => s.Action == "drift");
     }
 
-    [DockerFact]
+    [SqlFact]
     public async Task A_changed_changeset_is_drift_unless_runOnChange()
     {
         var connection = await sql.DatabaseAsync("drift");
@@ -107,7 +107,7 @@ public class DeployTests(SqlFixture sql, ITestOutputHelper output)
         await Assert.ThrowsAsync<InvalidOperationException>(() => new Deployer(connection, changesets, Changelog.Properties(SqlFixture.Master), _ => { }).DeployAsync());
     }
 
-    [DockerFact]
+    [SqlFact]
     public async Task The_ef_model_matches_the_deployed_tables_and_ledger_tables_are_append_only()
     {
         var connection = await sql.DatabaseAsync("efmodel");
@@ -120,15 +120,16 @@ public class DeployTests(SqlFixture sql, ITestOutputHelper output)
                      () => db.Claims.TemporalAll().ToListAsync(), () => db.ExtractedValues.ToListAsync(), () => db.Overrides.ToListAsync(), () => db.AuditEvents.ToListAsync(),
                      () => db.RuleOutcomes.ToListAsync(), () => db.ReviewItems.ToListAsync(), () => db.Formats.ToListAsync(), () => db.FormatVersions.ToListAsync(),
                      () => db.FormatFieldStats.ToListAsync(), () => db.UsageEvents.ToListAsync(), () => db.DocumentCosts.ToListAsync(), () => db.LedgerDigests.ToListAsync(),
+                     () => db.GlossaryAliases.TemporalAll().ToListAsync(), () => db.GlossaryAliasEvidence.ToListAsync(),
                  })
         {
             await query();
         }
 
         var kinds = await db.Database.SqlQueryRaw<string>(
-            "SELECT name + ':' + ledger_type_desc COLLATE DATABASE_DEFAULT AS Value FROM sys.tables WHERE ledger_type <> 0 AND schema_id = SCHEMA_ID('dbo') ORDER BY name").ToListAsync();
-        Assert.Equal(["AuditEvent:APPEND_ONLY_LEDGER_TABLE", "ChatTurn:APPEND_ONLY_LEDGER_TABLE", "ExtractedValue:APPEND_ONLY_LEDGER_TABLE", "LedgerDigest:APPEND_ONLY_LEDGER_TABLE",
-            "Override:APPEND_ONLY_LEDGER_TABLE", "UsageEvent:APPEND_ONLY_LEDGER_TABLE"], kinds);
+            "SELECT name + ':' + ledger_type_desc COLLATE DATABASE_DEFAULT AS Value FROM sys.tables WHERE ledger_type <> 0 AND is_dropped_ledger_table = 0 AND schema_id = SCHEMA_ID('dbo') ORDER BY name").ToListAsync();
+        Assert.Equal(["AuditEvent:APPEND_ONLY_LEDGER_TABLE", "ChatTurn:APPEND_ONLY_LEDGER_TABLE", "ExtractedValue:APPEND_ONLY_LEDGER_TABLE",
+            "GlossaryAliasEvidence:APPEND_ONLY_LEDGER_TABLE", "LedgerDigest:APPEND_ONLY_LEDGER_TABLE", "Override:APPEND_ONLY_LEDGER_TABLE", "UsageEvent:APPEND_ONLY_LEDGER_TABLE"], kinds);
         Assert.Equal("SYSTEM_VERSIONED_TEMPORAL_TABLE",
             await db.Database.SqlQueryRaw<string>("SELECT temporal_type_desc COLLATE DATABASE_DEFAULT AS Value FROM sys.tables WHERE name = 'Claim'").SingleAsync());
         Assert.Empty(await db.Database.SqlQueryRaw<string>("SELECT name AS Value FROM sys.schemas WHERE schema_id BETWEEN 5 AND 16383").ToListAsync());
@@ -138,7 +139,78 @@ public class DeployTests(SqlFixture sql, ITestOutputHelper output)
 [Collection("sql")]
 public class CommandTests(SqlFixture sql, ITestOutputHelper output)
 {
-    [DockerFact]
+    [SqlFact]
+    public async Task Item6_the_same_decision_applied_twice_writes_one_override_one_outbox_set_and_one_revision_bump()
+    {
+        var connection = await sql.DatabaseAsync("idempotent");
+        var store = SqlRecordStore.Create(connection);
+        var manifest = Samples.Manifest("up-i6", "doc-i6");
+        manifest.Submission = manifest.Submission with { QuoteId = "Q-SQL-I6" };
+        await store.UpdateManifestAsync("up-i6", _ => manifest, Actor.System);
+        var before = Samples.Result("up-i6", "doc-i6");
+        await store.SaveResultAsync(before, Actor.System);
+        await store.OpenReviewAsync(new ReviewItem { DocumentId = "doc-i6", UploadId = "up-i6", Kind = ReviewKinds.DocumentReview, State = "pending", OpenedAt = DateTimeOffset.UtcNow });
+        var decision = Samples.Override("doc-i6", "uw-1", ("policyPeriods[0].claims[0].medical.paid", 250m, "per adjuster note")) with { DecisionId = "dec-sql-i6" };
+        var (after, changes) = DocumentEdits.Apply(before, decision);
+        IReadOnlyList<OutboxMessage> Outbox() =>
+        [
+            OutboxMessage.Event(OutboxKinds.ReviewDecided, "Q-SQL-I6", "documents/doc-i6", new { quoteRevision = QuoteRevisions.Token }, "uw-1", decision.At).KeyedBy(decision.Key),
+            OutboxMessage.Event(OutboxKinds.QuoteRevised, "Q-SQL-I6", "quotes/Q-SQL-I6", new { quoteRevision = QuoteRevisions.Token }, "uw-1", decision.At).KeyedBy(decision.Key),
+        ];
+        var record = new DecisionRecord("up-i6", before, after, decision, changes, false, new QuoteRevisionBump("Q-SQL-I6", QuoteRevisions.ReviewDecided));
+
+        Assert.Equal(DecisionApplyResult.Applied, await store.ApplyDecisionAsync(record, default, Outbox()));
+        // The retried activity re-read the document (now one revision on) and recomputed: same decision id, so it is recognised.
+        var (again, againChanges) = DocumentEdits.Apply(after, decision);
+        Assert.Equal(DecisionApplyResult.AlreadyApplied, await store.ApplyDecisionAsync(record with { Before = after, After = again, Changes = againChanges }, default, Outbox()));
+
+        await using var db = new LossRunDbContext(LossRunDbContext.Options(connection));
+        Assert.Equal(1, await db.Overrides.CountAsync(o => o.DocumentId == "doc-i6"));
+        Assert.Equal(2, await db.Outbox.CountAsync(o => o.QuoteId == "Q-SQL-I6"));
+        Assert.Equal(1, await store.QuoteRevisionAsync("Q-SQL-I6"));
+        Assert.Equal(2, (await store.GetResultAsync("doc-i6"))!.Revision);
+    }
+
+    [SqlFact]
+    public async Task Brief32_item4_the_owner_is_transferred_and_cleared_with_an_audit_row_and_its_history_kept()
+    {
+        var connection = await sql.DatabaseAsync("quoteowner");
+        var store = SqlRecordStore.Create(connection);
+        var at = new DateTimeOffset(2026, 10, 26, 9, 0, 0, TimeSpan.Zero);
+        await store.ClaimQuoteOwnerAsync(new QuoteOwner("Q-SQL-OWN", "applicant-a", at, "applicant-a"));
+        var manager = new Actor("mgr-1", Roles.UWManager, "api");
+
+        await store.SetQuoteOwnerAsync(new QuoteOwner("Q-SQL-OWN", null, at.AddHours(1), "mgr-1"), "reserved id", manager);
+        Assert.Null((await store.GetQuoteOwnerAsync("Q-SQL-OWN"))!.ApplicantUserId);
+        Assert.Equal(("applicant-a", at), ((await store.GetQuoteOwnerAsync("Q-SQL-OWN"))!.CreatedBy, (await store.GetQuoteOwnerAsync("Q-SQL-OWN"))!.CreatedAt)); // who created it stays
+        await store.SetQuoteOwnerAsync(new QuoteOwner("Q-SQL-NEW", "applicant-b", at, "mgr-1"), "assigned to the broker", manager); // no row yet: inserted
+
+        Assert.Equal("applicant-b", (await store.GetQuoteOwnerAsync("Q-SQL-NEW"))!.ApplicantUserId);
+        var audit = (await store.AuditTrailAsync(null, "Q-SQL-OWN", 20)).Entries;
+        Assert.Contains(audit, e => e.Action == "quote.owner" && e.Rationale == "reserved id" && e.NewValue!.Contains(QuoteAudit.UnderwritersOnly, StringComparison.Ordinal));
+        await using var db = new LossRunDbContext(LossRunDbContext.Options(connection));
+        Assert.Equal(1, await db.Database.SqlQuery<int>($"SELECT COUNT(*) AS Value FROM dbo.QuoteOwnerHistory WHERE QuoteId = 'Q-SQL-OWN'").SingleAsync()); // system-versioned
+    }
+
+    [SqlFact]
+    public async Task Item15_a_direct_override_keeps_a_pending_confirm_format_review_open()
+    {
+        var connection = await sql.DatabaseAsync("keepopen");
+        var store = SqlRecordStore.Create(connection);
+        await store.UpdateManifestAsync("up-i15", _ => Samples.Manifest("up-i15", "doc-i15"), Actor.System);
+        var before = Samples.Result("up-i15", "doc-i15");
+        await store.SaveResultAsync(before, Actor.System);
+        await store.OpenReviewAsync(new ReviewItem { DocumentId = "doc-i15", UploadId = "up-i15", Kind = ReviewKinds.ConfirmFormat, State = "pending", OpenedAt = DateTimeOffset.UtcNow });
+        var decision = Samples.Override("doc-i15", "uw-1", ("policyPeriods[0].claims[0].medical.paid", 250m, "letter"));
+        var (after, changes) = DocumentEdits.Apply(before, decision);
+
+        Assert.Equal(DecisionApplyResult.Applied, await store.ApplyDecisionAsync(new DecisionRecord("up-i15", before, after, decision, changes, false, KeepReviewOpen: true)));
+
+        Assert.Equal("pending", (await store.GetReviewAsync("doc-i15"))!.State);
+        Assert.Equal(2, (await store.GetResultAsync("doc-i15"))!.Revision);
+    }
+
+    [SqlFact]
     public async Task Persist_override_and_proof_track_every_edit()
     {
         var connection = await sql.DatabaseAsync("commands");
@@ -157,8 +229,10 @@ public class CommandTests(SqlFixture sql, ITestOutputHelper output)
         await store.ApplyDecisionAsync(new DecisionRecord("up-1", before, afterFirst, first, firstChanges, false));
         var second = Samples.Override("doc-1", "uw-2", ("policyPeriods[0].claims[0].medical.paid", 260m, "second letter"), ("policyPeriods[0].claims[2].indemnity.reserve", 0m, "closed"));
         var (afterSecond, secondChanges) = DocumentEdits.Apply(afterFirst, second);
-        var review = await store.ApplyDecisionAsync(new DecisionRecord("up-1", afterFirst, afterSecond, second, secondChanges, false));
-        await store.ApplyDecisionAsync(new DecisionRecord("up-1", afterFirst, afterSecond, second, secondChanges, false)); // replayed event: idempotent
+        Assert.Equal(DecisionApplyResult.Applied, await store.ApplyDecisionAsync(new DecisionRecord("up-1", afterFirst, afterSecond, second, secondChanges, false)));
+        // Brief 30 item 7: a replayed stale decision is refused and says so (it used to be reported as applied).
+        Assert.Equal(DecisionApplyResult.Conflict, await store.ApplyDecisionAsync(new DecisionRecord("up-1", afterFirst, afterSecond, second, secondChanges, false)));
+        var review = (await store.GetReviewAsync("doc-1"))!;
 
         await using var db = new LossRunDbContext(LossRunDbContext.Options(connection));
         Assert.Equal("decided", review.State);
@@ -188,9 +262,14 @@ public class CommandTests(SqlFixture sql, ITestOutputHelper output)
 
         Assert.True(proof.Pass);
         Assert.Contains(proof.Checks, c => c.Name.StartsWith("b. UPDATE dbo.AuditEvent", StringComparison.Ordinal) && c.Pass);
+
+        // Brief 30 item 35: every append-only ledger table the database has is tampered with, not a hard-coded four.
+        var ledger = await db.Database.SqlQueryRaw<string>("SELECT name AS Value FROM sys.tables WHERE ledger_type_desc = N'APPEND_ONLY_LEDGER_TABLE' AND SCHEMA_NAME(schema_id) = N'dbo'").ToListAsync();
+        Assert.True(ledger.Count >= 7, string.Join(", ", ledger));
+        Assert.All(ledger, t => Assert.Contains(proof.Checks, c => c.Name == $"b. DELETE dbo.{t}" && c.Pass));
     }
 
-    [DockerFact]
+    [SqlFact]
     public async Task Quote_documents_overrides_and_feature_snapshots_round_trip_and_a_decision_invalidates_the_snapshots()
     {
         var connection = await sql.DatabaseAsync("analytics");
@@ -198,7 +277,7 @@ public class CommandTests(SqlFixture sql, ITestOutputHelper output)
         await store.UpdateManifestAsync("up-a", _ => Samples.Manifest("up-a", "doc-a"), new Actor("uw-1", Roles.Underwriter, "api"));
         var before = Samples.Result("up-a", "doc-a");
         await store.SaveResultAsync(before, Actor.System);
-        Assert.Equal([new QuoteDocument("doc-a", 1)], await store.DocumentsOfQuoteAsync("Q-100"));
+        Assert.Equal([new QuoteDocument("doc-a", 1, "pending")], await store.DocumentsOfQuoteAsync("Q-100")); // brief 30 item 16: with its review state
 
         var key = new FeatureSnapshotKey("Q-100", "rev-1", "1.0.0", "adjusted", "baseline");
         await store.SaveFeatureSnapshotAsync(new StoredFeatureSnapshot(key, new string('a', 64), 3, "{\"metrics\":[]}", DateTimeOffset.UtcNow));
@@ -240,7 +319,7 @@ public class CommandTests(SqlFixture sql, ITestOutputHelper output)
     }
 
     /// <summary>Round trips per decision (each ~41–54 ms between East US 2 and the Central US database): one, the stored procedure (brief 13).</summary>
-    [DockerFact]
+    [SqlFact]
     public async Task A_decision_takes_a_bounded_number_of_round_trips()
     {
         var connection = await sql.DatabaseAsync("roundtrips");
@@ -312,7 +391,7 @@ public class CommandTests(SqlFixture sql, ITestOutputHelper output)
         }
     }
 
-    [DockerFact]
+    [SqlFact]
     public async Task The_audit_row_and_its_outbox_rows_commit_together_or_not_at_all()
     {
         var connection = await sql.DatabaseAsync("outbox");
@@ -338,7 +417,40 @@ public class CommandTests(SqlFixture sql, ITestOutputHelper output)
         Assert.Empty(await store.PendingOutboxAsync(at.AddMinutes(1), 10));
     }
 
-    [DockerFact]
+    [SqlFact]
+    public async Task An_escalation_is_versioned_refuses_a_stale_write_and_commits_with_its_audit_and_event()
+    {
+        var connection = await sql.DatabaseAsync("escalation");
+        var store = SqlRecordStore.Create(connection);
+        await store.UpdateManifestAsync("up-1", _ => Samples.Manifest("up-1", "doc-1"), Actor.System);
+        await store.SaveResultAsync(Samples.Result("up-1", "doc-1"), Actor.System);
+        var at = new DateTimeOffset(2026, 10, 25, 12, 0, 0, TimeSpan.Zero);
+        var signal = new EscalationSignal(EscalationReasons.LearnExhausted, "fp:aaaaaaaaaaaa:bbbbbbbbbbbb", at, new EscalationTrace { RuleIds = ["R-10"], Step = "learn" })
+        {
+            DocumentIds = ["doc-1"], UploadIds = ["up-1"],
+        };
+        var (created, _) = EscalationLedger.Merge(null, signal, "system");
+        var audit = new AuditEvent(at, "system", "system", "escalation.raised", "up-1", "doc-1", $"escalations/{created.Id}");
+        Assert.True(await store.SaveEscalationAsync(created, 0, audit, Actor.System, [EscalationLedger.Event(created, true, "raised", "system", at)]));
+        Assert.False(await store.SaveEscalationAsync(created, 0, audit, Actor.System, [])); // a second first occurrence: re-read and count
+
+        var stored = (await store.GetEscalationAsync(created.Id))!;
+        Assert.Equal((1, 1, "R-10", "learn"), (stored.Version, stored.Count, stored.TraceSummary.RuleIds.Single(), stored.TraceSummary.Step));
+        var (counted, _) = EscalationLedger.Merge(stored, signal with { DocumentIds = ["doc-2"] }, "system");
+        Assert.True(await store.SaveEscalationAsync(counted, 1, audit with { Action = "escalation.updated" }, Actor.System, []));
+        Assert.False(await store.SaveEscalationAsync(counted, 1, audit, Actor.System, [])); // stale version
+        Assert.Equal((2, 2), ((await store.GetEscalationAsync(created.Id))!.Count, (await store.ListEscalationsAsync()).Single().Version));
+
+        await using var db = new LossRunDbContext(LossRunDbContext.Options(connection));
+        Assert.Equal(["escalation.raised", "escalation.updated"], await db.AuditEvents.Where(a => a.FieldPath == $"escalations/{created.Id}").OrderBy(a => a.Id).Select(a => a.Action).ToListAsync());
+        Assert.Equal(1, await db.Outbox.CountAsync(o => o.Kind == OutboxKinds.EscalationRaised));
+        Assert.Equal(2, await db.Escalations.TemporalAll().CountAsync(e => e.Id == created.Id)); // version 1 is history
+
+        var observation = Assert.Single(await store.EscalationObservationsAsync(at.AddYears(-5)));
+        Assert.Equal(("doc-1", "up-1"), (observation.DocumentId, observation.UploadId));
+    }
+
+    [SqlFact]
     public async Task A_quote_label_is_versioned_and_each_change_is_audited()
     {
         var connection = await sql.DatabaseAsync("quotelabel");
@@ -357,7 +469,7 @@ public class CommandTests(SqlFixture sql, ITestOutputHelper output)
         Assert.Equal(1, await db.QuoteLabels.TemporalAll().CountAsync(q => q.QuoteId == "Q-LOAD-1000" && q.RetiredUtc == null)); // the pre-retire version is history
     }
 
-    [DockerFact]
+    [SqlFact]
     public async Task Concurrent_manifest_updates_do_not_lose_items()
     {
         var connection = await sql.DatabaseAsync("manifest");
@@ -378,7 +490,7 @@ public class CommandTests(SqlFixture sql, ITestOutputHelper output)
         Assert.Equal(1, await db.AuditEvents.CountAsync(a => a.Action == "upload.create"));
     }
 
-    [DockerFact]
+    [SqlFact]
     public async Task The_sql_format_registry_keeps_specs_lifecycle_and_stats()
     {
         var connection = await sql.DatabaseAsync("formats");
@@ -409,7 +521,37 @@ public class CommandTests(SqlFixture sql, ITestOutputHelper output)
         Assert.Single(await registry.GetIndexAsync());
     }
 
-    [DockerFact]
+    [SqlFact]
+    public async Task Learned_aliases_live_in_sql_with_their_history_and_append_only_evidence()
+    {
+        // ADR 0019: dbo.GlossaryAlias (system-versioned) and dbo.GlossaryAliasEvidence (append-only ledger).
+        var connection = await sql.DatabaseAsync("aliases");
+        var options = LossRunDbContext.Options(connection);
+        var registry = new SqlFormatRegistry(() => new LossRunDbContext(options), new InMemoryFormatRegistry());
+        var at = new DateTimeOffset(2026, 10, 24, 12, 0, 0, TimeSpan.Zero);
+        LossRun.Contracts.LearnedMapping Learned(string formatId, string documentId) => new()
+        {
+            Header = "Comp Pd", CanonicalField = "claim.indemnity.paid", CarrierName = "Synthetic", FormatId = formatId, FormatVersion = "1", FirstSeenDocumentId = documentId,
+            FirstSeenUtc = at, LearnedBy = new LossRun.Contracts.LearnedBy { Model = "learn", PromptVersion = "learn-v8" }, Confidence = 0.9, TotalsTie = true,
+            Evidence = [new LossRun.Contracts.AliasEvidence { DocumentId = documentId, FormatRef = $"{formatId}@1", Route = "learn", TotalsTie = true, AtUtc = at }],
+        };
+        CarrierFormat Spec(string formatId) => new() { FormatId = formatId, Version = 1, ColumnMap = [new ColumnMapping { Source = "Comp Pd", Target = "claim.indemnity.paid" }] };
+
+        await registry.AppendLearnedMappingsAsync([Learned("fmt-a", "d1")]);
+        await registry.UpdateLearnedGlossaryAsync(g => AliasLifecycle.RecordVerified(g, Spec("fmt-a"), "d2", "replay", true, at.AddHours(1), new AliasPolicy(3, 2)));
+        var changes = await registry.UpdateLearnedGlossaryAsync(g => AliasLifecycle.RecordVerified(g, Spec("fmt-b"), "d3", "replay", true, at.AddHours(2), new AliasPolicy(3, 2)));
+        await registry.UpdateLearnedGlossaryAsync(g => AliasLifecycle.RetireOnCorrection(g, Spec("fmt-b"), "policyPeriods[0].claims[0].indemnity.paid", "uw-1", at.AddDays(1), "override:d3@2:x"));
+
+        Assert.Equal("glossary.alias.activated", Assert.Single(changes).Kind);
+        var alias = Assert.Single((await registry.GetLearnedGlossaryAsync()).Mappings);
+        Assert.Equal((LossRun.Contracts.AliasStatus.Retired, 3, "override:d3@2:x"), (alias.Status, alias.Evidence.Count, alias.RetiredAuditEventId));
+        Assert.Equal(at, alias.FirstSeenUtc);
+        await using var db = new LossRunDbContext(options);
+        Assert.Equal(["active", "candidate", "retired"], (await db.GlossaryAliases.TemporalAll().Select(a => a.Status).ToListAsync()).Distinct().Order());
+        await Assert.ThrowsAnyAsync<Exception>(() => db.Database.ExecuteSqlRawAsync("UPDATE dbo.GlossaryAliasEvidence SET Route = N'x'")); // ledger: append-only
+    }
+
+    [SqlFact]
     public async Task Hand_specs_under_the_sql_registry_keep_stats_and_can_be_retired()
     {
         var connection = await sql.DatabaseAsync("handspecs");
@@ -427,7 +569,7 @@ public class CommandTests(SqlFixture sql, ITestOutputHelper output)
         Assert.Equal((await hand.GetIndexAsync()).Count, (await registry.GetIndexAsync()).Count); // no duplicate index entries
     }
 
-    [DockerFact]
+    [SqlFact]
     public async Task A_thousand_claim_account_queries_fast()
     {
         var connection = await sql.DatabaseAsync("volume");

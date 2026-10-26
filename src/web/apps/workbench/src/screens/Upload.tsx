@@ -6,9 +6,9 @@ import { z } from "zod";
 import { CircleAlert, FileUp, Play, Plus, Trash2 } from "lucide-react";
 import { CostLine, ManifestList, ProcessingStepper, RoutingBadge, StateMessage, classificationWord, type Step } from "@lossrun/ui";
 import { getJson, postForm } from "../api/client.ts";
-import { readUploadEvents, type UploadEvent } from "../api/sse.ts";
+import { followUpload, type UploadEvent } from "../api/sse.ts";
 import { useMe } from "../api/queries.ts";
-import type { ManifestItem, UploadAccepted, UploadManifest, UploadStatusView } from "../api/types.ts";
+import type { KeptRowItem, ManifestItem, UploadAccepted, UploadManifest, UploadStatusView } from "../api/types.ts";
 import { Page } from "../shell/Shell.tsx";
 import { useTitle } from "../shell/hooks.ts";
 import { useUi } from "../state/ui.ts";
@@ -19,6 +19,8 @@ const ACCEPTED = ".pdf,.tif,.tiff,.png,.jpg,.jpeg,.xlsx,.xls,.csv,.zip";
 const schema = z.object({
   quoteId: z.string().trim().max(64, "At most 64 characters.").optional(),
   carrierHint: z.string().trim().max(120).optional(),
+  // Brief 23 Answers 2: used only when the loss run prints no valuation date; then R-32 flags it as stated by the submitter.
+  valuationDate: z.union([z.literal(""), z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use yyyy-mm-dd.")]).optional(),
   payroll: z
     .array(z.object({ effectiveDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use yyyy-mm-dd."), amount: z.coerce.number({ message: "Enter an amount." }).min(0, "Payroll cannot be negative.") }))
     .optional(),
@@ -121,6 +123,7 @@ export function UploadScreen() {
     for (const f of files) form.append("file", f, f.name);
     if (values.quoteId) form.append("quoteId", values.quoteId);
     if (values.carrierHint) form.append("carrierHint", values.carrierHint);
+    if (values.valuationDate) form.append("valuationDate", values.valuationDate);
     if (values.payroll && values.payroll.length > 0) form.append("payrollByPeriod", JSON.stringify(values.payroll.map((p) => ({ effectiveDate: p.effectiveDate, amount: Number(p.amount) }))));
     try {
       const accepted = await postForm<UploadAccepted>("/uploads", form, `ui-${crypto.randomUUID()}`);
@@ -128,13 +131,12 @@ export function UploadScreen() {
       const ctl = new AbortController();
       abort.current = ctl;
       const fetchManifest = async () => setManifest(await getJson<UploadManifest>(`/uploads/${accepted.uploadId}`));
-      await readUploadEvents(accepted.uploadId, (e) => onEvent(e, fetchManifest), ctl.signal).catch(async () => {
-        // The stream closes after ~200 s on the host: fall back to the status and manifest.
-        setStatus(await getJson<UploadStatusView>(`/uploads/${accepted.uploadId}/status`));
-        await fetchManifest();
-      });
+      // The stream closes after ~200 s on the host: followUpload then polls /status (and the manifest) until the end.
+      const how = await followUpload(accepted.uploadId, (e) => onEvent(e, fetchManifest), ctl.signal);
       await fetchManifest();
+      if (how === "timeout") setError("Still processing. The list below is the latest manifest; open the upload again later for the rest.");
     } catch (e) {
+      if ((e as Error).name === "AbortError") return; // a new upload or the replay took over
       setError((e as Error).message);
     } finally {
       setRunning(false);
@@ -243,6 +245,13 @@ export function UploadScreen() {
                     <p id="up-carrier-hint" className="lr-hint">When the report has no letterhead.</p>
                   </div>
                 ) : null}
+                <div className="lr-field">
+                  <label className="lr-label" htmlFor="up-valuation">Valuation date <span className="lr-meta">(optional)</span></label>
+                  <input id="up-valuation" type="date" className="lr-input" aria-invalid={!!err.valuationDate}
+                    aria-describedby={err.valuationDate ? "up-valuation-hint up-valuation-err" : "up-valuation-hint"} {...register("valuationDate")} />
+                  <p id="up-valuation-hint" className="lr-hint">Only used if the loss run prints no &ldquo;as of&rdquo; date. It is then shown as stated by you.</p>
+                  {err.valuationDate ? <p id="up-valuation-err" className="lr-error"><CircleAlert size={14} aria-hidden="true" />{err.valuationDate.message}</p> : null}
+                </div>
               </div>
               {!applicant ? (
                 <fieldset className="exposures">
@@ -317,7 +326,42 @@ function LossRunDetail({ item, progress, applicant }: { item: ManifestItem; prog
           <Link to="/documents/$documentId" params={{ documentId: item.documentId }}>Open<span className="lr-sr-only"> {item.fileName}</span></Link>
         </div>
       ) : null}
+      {done && !applicant && item.keptRows?.length ? <KeptRows rows={item.keptRows} fileName={item.fileName} /> : null}
     </div>
+  );
+}
+
+/** ADR 0020 amendment: rows of another line of business in the document, listed and counted, never in claims or totals. */
+function KeptRows({ rows, fileName }: { rows: KeptRowItem[]; fileName: string }) {
+  return (
+    <details className="kept-rows">
+      <summary>
+        {rows.length} row{rows.length === 1 ? "" : "s"} of other lines kept, not extracted<span className="lr-sr-only"> in {fileName}</span>
+      </summary>
+      <table className="lr-table">
+        <caption className="lr-sr-only">Rows kept from {fileName}</caption>
+        <thead>
+          <tr>
+            <th scope="col">Claim</th>
+            <th scope="col">Policy</th>
+            <th scope="col">Reason</th>
+            <th scope="col">Page</th>
+            <th scope="col" className="num">Total incurred</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r, i) => (
+            <tr key={`${r.claimNumber ?? ""}-${i}`}>
+              <td>{r.claimNumber ?? "—"}</td>
+              <td>{r.policyNumber ?? "—"}</td>
+              <td>{r.reason}</td>
+              <td>{r.page ?? "—"}</td>
+              <td className="num">{r.totalIncurred == null ? "—" : r.totalIncurred.toLocaleString("en-US", { style: "currency", currency: "USD" })}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </details>
   );
 }
 

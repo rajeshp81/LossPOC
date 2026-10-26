@@ -37,7 +37,20 @@ public static class Roles
     public const string UWManager = "UWManager";
     public const string Admin = "Admin";
 
+    /// <summary>Brief 26 Answers 3: works the investigation queue and reads everything a reviewer reads; never decides or overrides.</summary>
+    public const string Engineer = "Engineer";
+
+    /// <summary>Brief 25 Answers 2: the quote system's service identity — quote payload, upload manifests, integration status; writes nothing.</summary>
+    public const string QuoteSystem = "QuoteSystem";
+
+    /// <summary>Decides reviews, overrides values, acts on quotes.</summary>
     public static bool CanReview(string role) => role is Underwriter or UWManager or Admin;
+
+    /// <summary>Reads what a reviewer reads (documents, reviews, analytics, audit, costs).</summary>
+    public static bool CanRead(string role) => CanReview(role) || role is Engineer;
+
+    /// <summary>Reads the quote payload: the readers plus the quote system.</summary>
+    public static bool CanReadQuotePayload(string role) => CanRead(role) || role is QuoteSystem;
 }
 
 /// <summary><c>202</c> response of <c>POST /api/v1/uploads</c>.</summary>
@@ -52,7 +65,7 @@ public sealed record UploadAccepted(string UploadId, string StatusUrl, string Ev
 /// <param name="WorkspaceId">Ad-hoc chat workspace the upload belongs to (brief 12); such uploads have no quote.</param>
 public sealed record SubmissionInfo(string? QuoteId, string? CarrierHint, string UploaderRole, string UploaderId, DateOnly? ValuationDate = null,
     IReadOnlyList<ContextPeriod>? PolicyPeriods = null, IReadOnlyList<PeriodExposure>? PayrollByPeriod = null, IReadOnlyList<PeriodExposure>? FteByPeriod = null,
-    DateOnly? LastDayWorked = null, string? WorkspaceId = null)
+    DateOnly? LastDayWorked = null, string? WorkspaceId = null, DateOnly? TargetPolicyEffectiveDate = null, IReadOnlyList<int>? RequestedPolicyYears = null)
 {
     public SubmissionContext ToContext() => new(CarrierHint, QuoteId, UploaderRole, ValuationDate, PolicyPeriods);
 }
@@ -96,7 +109,16 @@ public sealed class ManifestItem
     public int? ClaimCount { get; set; }
     public decimal? CostUsd { get; set; }
     public string? ReviewKind { get; set; }
+
+    /// <summary>Brief 23 §2 (ADR 0020 amendment): rows of another line of business in this document, kept, not extracted.</summary>
+    public List<KeptRowItem>? KeptRows { get; set; }
+
+    /// <summary>Brief 30 item 4: printed values replay could not normalize (each one sends the document to Review); null when none.</summary>
+    public int? UnnormalizedValues { get; set; }
 }
+
+/// <summary>One kept row of a loss-run document: the row is listed and counted, never in claims or totals.</summary>
+public sealed record KeptRowItem(string? ClaimNumber, string? PolicyNumber, string Reason, int? Page, decimal? TotalIncurred);
 
 public sealed record UploadCost(decimal TotalUsd, int LlmCalls, int EmbeddingCalls, int Pages, IReadOnlyDictionary<string, decimal> ByDocument);
 
@@ -120,6 +142,20 @@ public sealed class DocumentResult
     public string? FormatRef { get; set; }
     public DocumentCost? Cost { get; set; }
     public string? ReviewState { get; set; }
+
+    /// <summary>
+    /// Brief 24 step 2: approved | unresolved | rejected per lineage path at this revision. Derived on read
+    /// (<see cref="WithFieldStatus"/>), never stored: the same review state, outcomes and lineage always give the same map.
+    /// </summary>
+    public Dictionary<string, LossRun.Rules.FieldStatus>? FieldStatus { get; set; }
+
+    /// <summary>A copy carrying <see cref="FieldStatus"/>; the stored result is left as it is.</summary>
+    public DocumentResult WithFieldStatus() => new()
+    {
+        DocumentId = DocumentId, UploadId = UploadId, Revision = Revision, Document = Document, RuleOutcomes = RuleOutcomes, Routing = Routing, FormatRef = FormatRef,
+        Cost = Cost, ReviewState = ReviewState,
+        FieldStatus = new(LossRun.Rules.FieldStatusEvaluator.Evaluate(Document, ReviewState, RuleOutcomes), StringComparer.Ordinal),
+    };
 }
 
 public static class ReviewKinds
@@ -150,6 +186,12 @@ public sealed class ReviewItem
     public ReviewDecision? Decision { get; set; }
 }
 
+/// <summary>Brief 32 item 7: <see cref="DocumentResult.ReviewState"/> of a document an underwriter reopened (its values are under review again).</summary>
+public static class ReviewStates
+{
+    public const string Reopened = "reopened";
+}
+
 public static class ReviewActions
 {
     public const string Accept = "accept";
@@ -158,7 +200,12 @@ public static class ReviewActions
 }
 
 /// <summary>Body of <c>POST /reviews/{documentId}/decision</c>.</summary>
-public sealed record ReviewDecisionRequest(string Action, IReadOnlyList<FieldOverride>? Overrides = null, bool PromoteToFormat = false, string? Rationale = null);
+/// <param name="Aliases">ADR 0019, confirm-format reviews only: accept, edit or reject each learned alias the format introduced; the ones not listed are accepted with the format.</param>
+/// <param name="PromoteToFormat">Brief 24 step 1: activate the document's format. Absent: true on a confirm-format item, false
+/// otherwise; an explicit false on a confirm-format item approves the document and leaves the format in shadow. Never with reject.</param>
+/// <param name="FormatChanges">Brief 34 A3: changes to the document's format the reviewer confirms (allow-list: <c>periods.fillDown</c> = true).</param>
+public sealed record ReviewDecisionRequest(string Action, IReadOnlyList<FieldOverride>? Overrides = null, bool? PromoteToFormat = null, string? Rationale = null,
+    IReadOnlyList<LossRun.Formats.AliasDecision>? Aliases = null, IReadOnlyDictionary<string, System.Text.Json.JsonElement>? FormatChanges = null);
 
 /// <summary><c>POST /reviews/{documentId}/reopen</c> (11 Answers 2).</summary>
 public sealed record ReopenRequest(string Reason);
@@ -173,8 +220,18 @@ public sealed record OverrideResult(string DocumentId, int Revision, int Changed
 public sealed record FieldOverride(string FieldPath, JsonElement NewValue, string Rationale);
 
 /// <summary>The decision as recorded and raised to the orchestration (who and when added by the API).</summary>
+/// <param name="DecisionId">Brief 30 item 6: generated by the API; the key that makes applying the decision idempotent (its outbox rows are keyed on it).</param>
 public sealed record ReviewDecision(string DocumentId, string Action, IReadOnlyList<FieldOverride> Overrides, bool PromoteToFormat, string? Rationale, string User,
-    string Role, DateTimeOffset At);
+    string Role, DateTimeOffset At, IReadOnlyList<LossRun.Formats.AliasDecision>? Aliases = null, string? DecisionId = null,
+    IReadOnlyDictionary<string, System.Text.Json.JsonElement>? FormatChanges = null)
+{
+    /// <summary>The idempotency key: <see cref="DecisionId"/>, or for a decision raised before brief 30 one derived from what identifies it.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string Key => DecisionId ?? "d-" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+        $"{DocumentId}|{Action}|{User}|{At.UtcTicks}")))[..24];
+
+    public static string NewId() => $"dec-{Guid.NewGuid():N}";
+}
 
 /// <summary>Append-only audit event (Blob JSONL now; SQL ledger in brief 09).</summary>
 public sealed record AuditEvent(DateTimeOffset At, string User, string Role, string Action, string UploadId, string? DocumentId, string? FieldPath = null,
@@ -188,8 +245,9 @@ public sealed record FormatSummary(string FormatId, int Version, string CarrierN
     string? Supersedes, string? VerificationGate);
 
 /// <summary><c>GET /documents/{id}/quote-payload</c> (shape in docs/api/quote-payload.md; feature math is brief 10).</summary>
+/// <param name="ValuationDateSource">Brief 23 Answers 2: printed, or submission when the run prints none (R-32).</param>
 public sealed record QuotePayload(string DocumentId, string? CarrierName, string? InsuredName, DateOnly? ValuationDate, IReadOnlyList<QuotePeriod> Periods,
-    IReadOnlyList<Claim> Claims);
+    IReadOnlyList<Claim> Claims, string? ValuationDateSource = null);
 
 public sealed record QuotePeriod(string? PolicyNumber, DateOnly? EffectiveDate, DateOnly? ExpirationDate, int ClaimCount, int OpenCount, MoneySums Indemnity,
     MoneySums Medical, MoneySums Expense, MoneySums Total);
@@ -197,7 +255,10 @@ public sealed record QuotePeriod(string? PolicyNumber, DateOnly? EffectiveDate, 
 public sealed record MoneySums(decimal Paid, decimal Reserve, decimal Incurred);
 
 /// <summary>Outbound webhook body (<c>X-LossRun-Signature: sha256=…</c> HMAC over the raw body).</summary>
-public sealed record WebhookEnvelope(string Event, string UploadId, DateTimeOffset OccurredAt, string Status, int Documents, int AwaitingReview, decimal CostUsd);
+/// <param name="SentAt">Brief 30 item 30: when this delivery was signed (inside the signed body); a receiver refuses one older than 5 minutes.</param>
+/// <param name="Nonce">Brief 30 item 30: unique per delivery (inside the signed body); a receiver refuses one it has seen.</param>
+public sealed record WebhookEnvelope(string Event, string UploadId, DateTimeOffset OccurredAt, string Status, int Documents, int AwaitingReview, decimal CostUsd,
+    DateTimeOffset? SentAt = null, string? Nonce = null);
 
 public sealed record ApiError(string Code, string Message);
 

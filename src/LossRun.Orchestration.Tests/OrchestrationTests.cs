@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using LossRun.Api.Contracts;
 using LossRun.Contracts;
+using LossRun.Data;
 using LossRun.Formats;
 using LossRun.Ingestion;
 using LossRun.Ingestion.ContentUnderstanding;
@@ -13,7 +14,7 @@ using LossRun.Rules;
 namespace LossRun.Orchestration.Tests;
 
 /// <summary>Orchestrator logic with fake activities (brief 07 acceptance: fan-out, review wait + timer, custom status).</summary>
-public class OrchestratorTests
+public partial class OrchestratorTests
 {
     private static FakeOrchestrationContext.Harness Harness(params DocumentOutcome[] outcomes)
     {
@@ -53,6 +54,22 @@ public class OrchestratorTests
         var recorded = (ItemsInput)h.ActivityCalls.Single(c => c.Activity == ActivityNames.RecordItems).Input!;
         Assert.Equal(4, recorded.Items.Count); // the kept-not-processed segment is in the manifest, not in processing
         Assert.Equal((UploadStatuses.Completed, 3), (summary.Status, summary.Documents));
+    }
+
+    [Fact]
+    public async Task A_failed_parse_marks_the_upload_failed_and_the_orchestration_still_fails()
+    {
+        // Brief 23 follow-up: the missing-changeset outage left every manifest "processing" for good.
+        var h = Harness();
+        h.Activity<FileWork, ParseResult>(ActivityNames.ParseFile, _ =>
+            throw new Microsoft.DurableTask.TaskFailedException(ActivityNames.ParseFile, 1, new Microsoft.DurableTask.TaskFailureDetails("SqlException", "Invalid object name 'dbo.X'.", null, null, null)));
+        h.Activity<FailInput, object?>(ActivityNames.FailUpload, _ => null);
+
+        await Assert.ThrowsAsync<Microsoft.DurableTask.TaskFailedException>(() => UploadOrchestration.RunAsync(new FakeOrchestrationContext("up-1", h), new UploadInput("up-1", TimeSpan.FromDays(7))));
+
+        var failed = (FailInput)h.ActivityCalls.Single(c => c.Activity == ActivityNames.FailUpload).Input!;
+        Assert.Equal("up-1", failed.UploadId);
+        Assert.DoesNotContain(h.ActivityCalls, c => c.Activity == ActivityNames.CompleteUpload);
     }
 
     [Fact]
@@ -100,7 +117,7 @@ public class OrchestratorTests
 }
 
 /// <summary>Offline end to end: the real activities on an in-memory store, recorded CU responses and a fake learn model.</summary>
-public class EndToEndTests
+public partial class EndToEndTests
 {
     private sealed class FakeCu(bool tamper = false) : IContentUnderstandingService
     {
@@ -133,10 +150,13 @@ public class EndToEndTests
     {
         public int Calls { get; private set; }
 
+        /// <summary>Brief 26: a reply that never verifies (the learn runs out of attempts).</summary>
+        public string? Reply { get; set; }
+
         public Task<ModelResponse> CompleteAsync(ModelRequest request, CancellationToken cancellationToken = default)
         {
             Calls++;
-            var json = File.ReadAllText(Fixture.File("Specs", "fictional-casualty.proposal.json"));
+            var json = Reply ?? File.ReadAllText(Fixture.File("Specs", "fictional-casualty.proposal.json"));
             return Task.FromResult(new ModelResponse(json, 1000, 0, 500, 0, TimeSpan.Zero, $"m-{Calls}", ModelUsage.Events(request, 1000, 0, 500, $"m-{Calls}", "DataZoneStandard", "eastus2", DateTimeOffset.UnixEpoch)));
         }
     }
@@ -202,9 +222,12 @@ public class EndToEndTests
     private sealed record Rig(UploadApi Api, InlineOrchestrations Orchestrations, InMemoryObjectStore Store, InMemoryFormatRegistry Registry, CapturingWebhooks Webhooks,
         FakeModel Model, UploadActivities Activities, LossRunRuntime Runtime);
 
-    private static async Task<Rig> RigAsync(bool tamper = false, LossRun.Data.IRecordStore? records = null)
+    /// <param name="wrapRecords">Brief 33: wraps the rig's Blob record store (a fault-injecting proxy) before anything uses it.</param>
+    private static async Task<Rig> RigAsync(bool tamper = false, LossRun.Data.IRecordStore? records = null, ApiOptions? options = null,
+        Func<LossRun.Data.IRecordStore, LossRun.Data.IRecordStore>? wrapRecords = null)
     {
         var store = new InMemoryObjectStore();
+        records ??= wrapRecords?.Invoke(new BlobRecordStore(store));
         var registry = new InMemoryFormatRegistry();
         await FormatDirectory.LoadIntoAsync(Fixture.File("formats"), registry, maxVersion: 1);
         var webhooks = new CapturingWebhooks("hook-secret");
@@ -213,7 +236,7 @@ public class EndToEndTests
             new LearnOptions { LearnDeployment = "learn", DeltaDeployment = "delta" }, _ => null, _ => model, webhooks, TimeProvider.System, Records: records);
         var activities = new UploadActivities(runtime);
         var orchestrations = new InlineOrchestrations(activities);
-        return new Rig(new UploadApi(runtime, orchestrations), orchestrations, store, registry, webhooks, model, activities, runtime);
+        return new Rig(new UploadApi(runtime, orchestrations, options), orchestrations, store, registry, webhooks, model, activities, runtime);
     }
 
     private static readonly Caller Applicant = new("applicant-1", Roles.Applicant);
@@ -314,10 +337,34 @@ public class EndToEndTests
         Assert.Contains("review.reopened", trail);
         Assert.Contains("review.accept", trail);
         Assert.Contains("override", trail);
+        // Brief 24 step 3: reopened again and decided, so the quote moved upload → decision → override → reopen → decision.
+        Assert.Equal(201, (await commands.ReopenAsync(Underwriter, doc, new ReopenRequest("one more check"))).Status);
+        Assert.Equal(200, (await rig.Api.DecideAsync(Underwriter, doc, new ReviewDecisionRequest(ReviewActions.Accept, Rationale: "still right"))).Status);
+
         var outbox = await rig.Runtime.RecordStore.OutboxAsync("Q-12B", 50);
-        Assert.Equal(2, outbox.Count(o => o.Kind == LossRun.Data.OutboxKinds.ReviewDecided));
+        Assert.Equal(3, outbox.Count(o => o.Kind == LossRun.Data.OutboxKinds.ReviewDecided));
         Assert.Single(outbox, o => o.Kind == LossRun.Data.OutboxKinds.UploadCompleted && o.Channel == LossRun.Data.OutboxChannels.Event);
-        Assert.Single(outbox, o => o.Kind == LossRun.Data.OutboxKinds.QuotePayload && o.Channel == LossRun.Data.OutboxChannels.Command);
+        // One quote.payload per change (ADR 0024), each pinned to a strictly higher revision, each with its quote.revised.
+        static int Revision(LossRun.Data.OutboxMessage o) => JsonNode.Parse(o.PayloadJson)!["quoteRevision"]!.GetValue<int>();
+        var pushes = outbox.Where(o => o.Kind == LossRun.Data.OutboxKinds.QuotePayload && o.Channel == LossRun.Data.OutboxChannels.Command)
+            .OrderBy(o => o.CreatedAt).ToList();
+        Assert.Equal([1, 2, 3, 4, 5, 6], pushes.Select(Revision)); // brief 30 item 16: each reopen moves the quote too
+        Assert.Equal(["upload-completed", "reopened", "reopen-decided", "override", "reopened", "reopen-decided"], pushes.Select(o => JsonNode.Parse(o.PayloadJson)!["cause"]!.GetValue<string>()));
+        Assert.All(pushes, p => Assert.EndsWith($"?revision={Revision(p)}", JsonNode.Parse(p.PayloadJson)!["quotePayloadUrl"]!.GetValue<string>()));
+        Assert.Equal([1, 2, 3, 4, 5, 6], outbox.Where(o => o.Kind == LossRun.Data.OutboxKinds.QuoteRevised).Select(Revision).Order());
+        Assert.DoesNotContain(outbox, o => o.PayloadJson.Contains(LossRun.Data.QuoteRevisions.Token, StringComparison.Ordinal));
+        Assert.Equal(6, await rig.Runtime.RecordStore.QuoteRevisionAsync("Q-12B"));
+
+        // The payload names the revision; a pinned fetch of an older one is superseded; If-None-Match on the current one is 304.
+        var analytics = new QuoteAnalytics(rig.Runtime);
+        var current = await analytics.QuotePayloadAsync(Underwriter, "Q-12B");
+        Assert.Equal(("\"q-6\"", 6), (current.Headers!["ETag"], JsonNode.Parse(current.Bytes!)!["quoteRevision"]!.GetValue<int>()));
+        Assert.Equal(200, (await analytics.QuotePayloadAsync(Underwriter, "Q-12B", revision: 6)).Status);
+        var stale = await analytics.QuotePayloadAsync(Underwriter, "Q-12B", revision: 5);
+        Assert.Equal((409, "revision-superseded"), (stale.Status, ((ApiError)stale.Body!).Code));
+        Assert.Equal(404, (await analytics.QuotePayloadAsync(Underwriter, "Q-12B", revision: 7)).Status);
+        Assert.Equal(304, (await analytics.QuotePayloadAsync(Underwriter, "Q-12B", ifNoneMatch: "\"q-6\"")).Status);
+        Assert.Equal(200, (await analytics.QuotePayloadAsync(Underwriter, "Q-12B", ifNoneMatch: "\"q-5\"")).Status);
 
         static OverrideRequest Override(string reserve) => new(
             [new FieldOverride("policyPeriods[0].claims[1].medical.reserve", JsonDocument.Parse(reserve).RootElement, "adjuster note: reserve reduced")], "reserve update");
@@ -367,7 +414,7 @@ public class EndToEndTests
         Assert.Equal(200, (await rig.Api.GetUploadAsync(Underwriter, first.UploadId)).Status);
     }
 
-    [LossRun.Data.Tests.DockerFact]
+    [LossRun.Data.Tests.SqlFact]
     public async Task With_sql_as_system_of_record_the_review_flow_writes_ledger_rows_and_the_audit_proof_passes()
     {
         var sql = new LossRun.Data.Tests.SqlFixture();
@@ -412,9 +459,63 @@ public class EndToEndTests
             Assert.Equal(2, await db.Overrides.CountAsync());
             Assert.True(await db.UsageEvents.AnyAsync());
             Assert.Equal("Q-7", (await db.Documents.SingleAsync()).QuoteId);
+
+            // Brief 24 step 3: the completion waited for the review (no push), so the decision's transaction wrote the quote's one
+            // quote.payload command, with the revision dbo.ApplyDecision bumped to (1 completion, 2 decision).
+            var push = Assert.Single(await db.Outbox.Where(o => o.Kind == LossRun.Data.OutboxKinds.QuotePayload).ToListAsync());
+            Assert.Equal((2, "review-decided"), (JsonNode.Parse(push.PayloadJson)!["quoteRevision"]!.GetValue<int>(), JsonNode.Parse(push.PayloadJson)!["cause"]!.GetValue<string>()));
+            Assert.Equal(2, await rig.Runtime.RecordStore.QuoteRevisionAsync("Q-7"));
+            Assert.Equal(2, await db.Outbox.CountAsync(o => o.Kind == LossRun.Data.OutboxKinds.QuoteRevised));
+            Assert.DoesNotContain(await db.Outbox.Select(o => o.PayloadJson).ToListAsync(), p => p.Contains(LossRun.Data.QuoteRevisions.Token));
             var proof = await LossRun.Data.AuditProof.RunAsync(connection);
             Assert.True(proof.Pass, string.Join("; ", proof.Checks.Where(c => !c.Pass).Select(c => $"{c.Name}: {c.Detail}")));
             Assert.Equal(1, proof.ClaimsWithHistory);
+        }
+        finally
+        {
+            await sql.DisposeAsync();
+        }
+    }
+
+    [LossRun.Data.Tests.SqlFact]
+    public async Task With_sql_a_rejected_document_leaves_the_chat_scope_and_the_payload_and_the_audit_proof_passes()
+    {
+        // Brief 24 step 2 on the ledger: the reject is an ordinary decision (ledger rows, audit proof), and the SQL chat scope
+        // and the quote payload both drop the document.
+        var sql = new LossRun.Data.Tests.SqlFixture();
+        await sql.InitializeAsync();
+        try
+        {
+            var connection = await sql.DatabaseAsync("reject");
+            var rig = await RigAsync(records: LossRun.Data.SqlRecordStore.Create(connection));
+            var keep = (UploadAccepted)(await rig.Api.CreateUploadAsync(Applicant, [new UploadFile("lossrun-native.pdf", Fixture.Bytes("lossrun-native.pdf"))], "Q-8", null, "sql-keep")).Body!;
+            var drop = (UploadAccepted)(await rig.Api.CreateUploadAsync(Applicant, [new UploadFile("lossrun2-native.pdf", Fixture.Bytes("lossrun2-native.pdf"))], "Q-8", null, "sql-drop")).Body!;
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while ((await ManifestAsync(rig, drop.UploadId)).Items is not [{ Status: not ItemStatuses.Processing }] && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(200);
+            }
+
+            var kept = Assert.Single((await ManifestAsync(rig, keep.UploadId)).Items).DocumentId!;
+            var rejected = Assert.Single((await ManifestAsync(rig, drop.UploadId)).Items).DocumentId!;
+            Assert.Equal(2, (await rig.Runtime.RecordStore.DocumentsInScopeAsync(ChatScopes.Quote, "Q-8", null)).Count);
+
+            Assert.Equal(202, (await rig.Api.DecideAsync(Underwriter, rejected, new ReviewDecisionRequest(ReviewActions.Reject, Rationale: "another account's run"))).Status);
+            deadline = DateTime.UtcNow.AddSeconds(30);
+            while ((await rig.Runtime.RecordStore.DocumentHeadAsync(rejected))?.ReviewState != ReviewActions.Reject && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(200);
+            }
+
+            Assert.Equal(kept, Assert.Single(await rig.Runtime.RecordStore.DocumentsInScopeAsync(ChatScopes.Quote, "Q-8", null)).DocumentId);
+            var payload = JsonNode.Parse(System.Text.Encoding.UTF8.GetString((await new QuoteAnalytics(rig.Runtime).QuotePayloadAsync(Underwriter, "Q-8")).Bytes!))!;
+            Assert.Equal(rejected, Assert.Single(payload["excluded"]!.AsArray())!["documentId"]!.GetValue<string>());
+            Assert.DoesNotContain(payload["claims"]!.AsArray(), c => c!["id"]!.GetValue<string>().StartsWith(rejected + "/", StringComparison.Ordinal));
+
+            await using var db = new LossRun.Data.LossRunDbContext(LossRun.Data.LossRunDbContext.Options(connection));
+            Assert.Contains("review.reject", await db.AuditEvents.Select(a => a.Action).ToListAsync());
+            var proof = await LossRun.Data.AuditProof.RunAsync(connection);
+            Assert.True(proof.Pass, string.Join("; ", proof.Checks.Where(c => !c.Pass).Select(c => $"{c.Name}: {c.Detail}")));
         }
         finally
         {
@@ -660,6 +761,313 @@ public class EndToEndTests
         Assert.Single(items, i => i.RoutingTier == "Learned");
         Assert.True(2 == items.Count(i => i.RoutingTier is "ReplayAccepted" && i.FormatRef == items.Single(l => l.RoutingTier == "Learned").FormatRef),
             string.Join("; ", items.Select(i => $"{i.RoutingTier}/{i.FormatRef}/{i.Status}/{i.ReviewKind}/{i.Badge}")));
+    }
+
+    [Fact]
+    public async Task The_confirm_format_review_decides_the_learned_aliases_and_a_correction_retires_the_one_it_read_through()
+    {
+        // ADR 0019. The learned spec maps headers the seed resolves; two aliases the format introduced are recorded as candidates.
+        var rig = await RigAsync();
+        var accepted = (UploadAccepted)(await rig.Api.CreateUploadAsync(Applicant, [new UploadFile("lossrun2-native.pdf", Fixture.Bytes("lossrun2-native.pdf"))], null, null, null)).Body!;
+        var item = Assert.Single((await ManifestAsync(rig, accepted.UploadId)).Items);
+        var spec = (await rig.Registry.GetAsync("fictional-casualty-group-pdf"))!;
+        var paid = spec.ColumnMap.First(c => c.Target.StartsWith("claim.", StringComparison.Ordinal) && c.Target.EndsWith(".paid", StringComparison.Ordinal));
+        LearnedMapping Alias(string header, string field) => new()
+        {
+            Header = header, CanonicalField = field, CarrierName = spec.CarrierName, FormatId = spec.FormatId, FormatVersion = "1", FirstSeenDocumentId = item.DocumentId,
+            LearnedBy = new LearnedBy { Model = "learn", PromptVersion = "learn-v8" }, Confidence = 0.9,
+            Evidence = [new AliasEvidence { DocumentId = item.DocumentId, FormatRef = spec.Ref, Route = "learn", TotalsTie = true }],
+        };
+        await rig.Registry.AppendLearnedMappingsAsync([Alias(paid.Source, paid.Target), Alias("Mystery Column", "claim.status")]);
+
+        Assert.Equal(400, (await rig.Api.DecideAsync(Underwriter, item.DocumentId, new ReviewDecisionRequest(ReviewActions.Accept,
+            Aliases: [new AliasDecision("Mystery Column", "claim.status", AliasDecision.Edit, "claim.notAField")]))).Status);
+        await rig.Api.DecideAsync(Underwriter, item.DocumentId, new ReviewDecisionRequest(ReviewActions.Accept, Rationale: "format looks right",
+            Aliases: [new AliasDecision("Mystery Column", "claim.status", AliasDecision.Reject)]));
+        await rig.Orchestrations.Running!.WaitAsync(TimeSpan.FromSeconds(30));
+
+        var aliases = (List<LearnedMapping>)(await rig.Api.ListAliasesAsync(spec.FormatId)).Body!;
+        Assert.Equal(AliasStatus.Active, aliases.Single(a => a.Header == paid.Source).Status); // accepted with the format
+        Assert.Equal(AliasStatus.Retired, aliases.Single(a => a.Header == "Mystery Column").Status);
+
+        // A correction of a value read through the accepted alias retires it, linked to the override.
+        var doc = (await rig.Runtime.RecordStore.GetResultAsync(item.DocumentId))!;
+        var path = $"policyPeriods[0].claims[0].{paid.Target["claim.".Length..]}";
+        var overridden = await new DocumentCommands(rig.Runtime).OverrideAsync(Underwriter, item.DocumentId,
+            new OverrideRequest([new FieldOverride(path, JsonDocument.Parse("1234.00").RootElement, "the printed value was misread")], "correction"));
+        Assert.Equal(200, overridden.Status);
+
+        var retired = ((List<LearnedMapping>)(await rig.Api.ListAliasesAsync(spec.FormatId, AliasStatus.Retired)).Body!).Single(a => a.Header == paid.Source);
+        Assert.Equal($"override:{item.DocumentId}@{doc.Revision + 1}:{path}", retired.RetiredAuditEventId);
+        var audit = string.Join("\n", await Task.WhenAll((await rig.Store.ListAsync(Containers.Extractions, "audit/")).Select(async k => (await rig.Store.GetAsync(Containers.Extractions, k))!.ToString())));
+        Assert.Contains("glossary.alias.accepted", audit);
+        Assert.Contains("glossary.alias.rejected", audit);
+        Assert.Contains("glossary.alias.retired", audit);
+    }
+
+    [Fact]
+    public async Task Accept_or_reject_with_overrides_is_refused_never_dropped()
+    {
+        // Brief 24 step 1: typed corrections sent with "Accept extracted values" were silently discarded.
+        var rig = await RigAsync(tamper: true);
+        var accepted = (UploadAccepted)(await rig.Api.CreateUploadAsync(Applicant, [new UploadFile("lossrun-native.pdf", Fixture.Bytes("lossrun-native.pdf"))], null, null, null)).Body!;
+        var item = Assert.Single((await ManifestAsync(rig, accepted.UploadId)).Items);
+        var change = new FieldOverride("policyPeriods[0].subtotals.medical.paid", JsonDocument.Parse("9200").RootElement, "printed subtotal mis-read");
+
+        foreach (var action in new[] { ReviewActions.Accept, ReviewActions.Reject })
+        {
+            var refused = await rig.Api.DecideAsync(Underwriter, item.DocumentId, new ReviewDecisionRequest(action, [change], Rationale: "looks fine overall"));
+            Assert.Equal(400, refused.Status);
+            Assert.Contains("overrides-not-allowed", JsonSerializer.Serialize(refused.Body));
+        }
+
+        Assert.Contains(((List<ReviewItem>)(await rig.Api.ListReviewsAsync(Underwriter, "pending")).Body!), r => r.DocumentId == item.DocumentId); // nothing was decided
+    }
+
+    [Fact]
+    public async Task Rejecting_a_document_marks_it_rejected_and_never_activates_a_format()
+    {
+        var rig = await RigAsync();
+        var accepted = (UploadAccepted)(await rig.Api.CreateUploadAsync(Applicant, [new UploadFile("lossrun2-native.pdf", Fixture.Bytes("lossrun2-native.pdf"))], null, null, null)).Body!;
+        var item = Assert.Single((await ManifestAsync(rig, accepted.UploadId)).Items);
+        Assert.Equal(ReviewKinds.ConfirmFormat, item.ReviewKind);
+
+        // promoteToFormat: true with reject is ignored: the server never honours it with a reject.
+        Assert.Equal(202, (await rig.Api.DecideAsync(Underwriter, item.DocumentId,
+            new ReviewDecisionRequest(ReviewActions.Reject, PromoteToFormat: true, Rationale: "not a loss run of this account"))).Status);
+        await rig.Orchestrations.Running!.WaitAsync(TimeSpan.FromSeconds(30));
+
+        var result = (DocumentResult)(await rig.Api.GetDocumentAsync(Underwriter, item.DocumentId)).Body!;
+        Assert.Equal(("reject", 2), (result.ReviewState, result.Revision));
+        Assert.Equal(ItemStatuses.Rejected, (await ManifestAsync(rig, accepted.UploadId)).Items.Single().Status);
+        var formats = (List<FormatSummary>)(await rig.Api.ListFormatsAsync()).Body!;
+        Assert.Contains(formats, f => f.FormatId == "fictional-casualty-group-pdf" && f.Status == FormatLifecycle.Shadow);
+    }
+
+    [Fact]
+    public async Task Approve_document_only_leaves_a_confirm_format_item_in_shadow()
+    {
+        // Brief 24 step 1: on a confirm-format item promoteToFormat: false approves the document and keeps the format in shadow.
+        var rig = await RigAsync();
+        var accepted = (UploadAccepted)(await rig.Api.CreateUploadAsync(Applicant, [new UploadFile("lossrun2-native.pdf", Fixture.Bytes("lossrun2-native.pdf"))], null, null, null)).Body!;
+        var item = Assert.Single((await ManifestAsync(rig, accepted.UploadId)).Items);
+
+        await rig.Api.DecideAsync(Underwriter, item.DocumentId, new ReviewDecisionRequest(ReviewActions.Accept, PromoteToFormat: false, Rationale: "values right; format not yet"));
+        await rig.Orchestrations.Running!.WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal("accept", ((DocumentResult)(await rig.Api.GetDocumentAsync(Underwriter, item.DocumentId)).Body!).ReviewState);
+        var formats = (List<FormatSummary>)(await rig.Api.ListFormatsAsync()).Body!;
+        Assert.Contains(formats, f => f.FormatId == "fictional-casualty-group-pdf" && f.Status == FormatLifecycle.Shadow);
+    }
+
+    [Fact]
+    public async Task The_dated_demo_csv_replays_with_resolved_periods_and_the_plain_csv_still_needs_its_dates()
+    {
+        // Brief 25 Answers 3: the demo's first upload fills values (policy term on every row, valuation date from the upload);
+        // the second, the plain export, shows the R-33 markers.
+        var rig = await RigAsync();
+        var dated = (UploadAccepted)(await rig.Api.CreateUploadAsync(Applicant, [new UploadFile("lossrun-export-dated.csv", Fixture.Bytes("lossrun-export-dated.csv"))], "Q-DATED", null,
+            null, valuationDate: new DateOnly(2024, 6, 30))).Body!;
+        var item = Assert.Single((await ManifestAsync(rig, dated.UploadId)).Items);
+        Assert.Equal(("ReplayAccepted", "synthetic-mutual-csv-dated@1"), (item.RoutingTier, item.FormatRef));
+        var payload = JsonNode.Parse(System.Text.Encoding.UTF8.GetString((await new QuoteAnalytics(rig.Runtime).QuotePayloadAsync(Underwriter, "Q-DATED")).Bytes!))!.AsObject();
+        var periods = payload["policyPeriods"]!.AsArray();
+        Assert.Equal(2, periods.Count);
+        Assert.All(periods, p => Assert.NotNull(p!["effectiveDate"]));
+        Assert.All(periods, p => Assert.NotNull(p!["valuationDate"]));
+
+        var plain = (UploadAccepted)(await rig.Api.CreateUploadAsync(Applicant, [new UploadFile("lossrun-export.csv", Fixture.Bytes("lossrun-export.csv"))], "Q-PLAIN", null, null)).Body!;
+        Assert.Equal("synthetic-mutual-csv@1", Assert.Single((await ManifestAsync(rig, plain.UploadId)).Items).FormatRef);
+    }
+
+    [Fact]
+    public async Task R15_and_R25_evaluate_once_the_quote_supplies_a_target_date_and_requested_years()
+    {
+        // Brief 29 §3: no production path supplied a RuleContext, so both rules were always not-applicable.
+        var rig = await RigAsync();
+        RuleOutcome Rule(DocumentResult r, string id) => r.RuleOutcomes.Single(o => o.RuleId == id);
+        async Task<DocumentResult> Upload(string quote, DateOnly? target, int[]? years)
+        {
+            var accepted = (UploadAccepted)(await rig.Api.CreateUploadAsync(Applicant, [new UploadFile("lossrun-export-dated.csv", Fixture.Bytes("lossrun-export-dated.csv"))], quote, null,
+                $"r15-{quote}", valuationDate: new DateOnly(2024, 6, 30), targetPolicyEffectiveDate: target, requestedPolicyYears: years)).Body!; // own key: same bytes
+            var doc = Assert.Single((await ManifestAsync(rig, accepted.UploadId)).Items).DocumentId;
+            return (DocumentResult)(await rig.Api.GetDocumentAsync(Underwriter, doc)).Body!;
+        }
+
+        var none = await Upload("Q-NOCTX", null, null); // the synthetic corpus case: no context, both n/a, routing unchanged
+        Assert.Equal((RuleStatus.NotApplicable, RuleStatus.NotApplicable), (Rule(none, "R-15").Status, Rule(none, "R-25").Status));
+
+        // Valued 2024-06-30, quoting 2025-01-01 (185 days): stale. Periods 2022 and 2023, 2024 requested: missing. Both soft.
+        var stale = await Upload("Q-CTX", new DateOnly(2025, 1, 1), [2022, 2023, 2024]);
+        Assert.Equal((RuleStatus.Fail, RuleSeverity.Soft), (Rule(stale, "R-15").Status, Rule(stale, "R-15").Severity));
+        Assert.Equal((RuleStatus.Fail, RuleSeverity.Soft), (Rule(stale, "R-25").Status, Rule(stale, "R-25").Severity));
+        Assert.Equal("ReplayAccepted", stale.Routing!.Tier.ToString()); // context rules never push a document to delta
+        var context = (QuoteContext)(await new WorkbenchApi(rig.Runtime).GetContextAsync(Underwriter, "Q-CTX")).Body!;
+        Assert.Equal((new DateOnly(2025, 1, 1), 3), (context.TargetPolicyEffectiveDate, context.RequestedPolicyYears!.Count)); // merged from the upload
+
+        // PUT /quotes/{q}/context, then a value change re-validates with the new context: both pass.
+        Assert.Equal(200, (await new WorkbenchApi(rig.Runtime).PutContextAsync(Underwriter, "Q-CTX", context with { TargetPolicyEffectiveDate = new DateOnly(2024, 7, 15), RequestedPolicyYears = [2022, 2023] })).Status);
+        var path = stale.Document.Lineage!.Keys.First(k => k.EndsWith(".claimantName", StringComparison.Ordinal));
+        Assert.Equal(200, (await new DocumentCommands(rig.Runtime).OverrideAsync(Underwriter, stale.DocumentId,
+            new OverrideRequest([new FieldOverride(path, JsonDocument.Parse("\"Synthetic Claimant A\"").RootElement, "spelling per the broker")], "context changed"))).Status);
+        var after = (DocumentResult)(await rig.Api.GetDocumentAsync(Underwriter, stale.DocumentId)).Body!;
+        Assert.Equal((RuleStatus.Pass, RuleStatus.Pass), (Rule(after, "R-15").Status, Rule(after, "R-25").Status));
+    }
+
+    [Fact]
+    public async Task Engineer_reads_but_never_decides_and_the_quote_system_reads_only_the_payload()
+    {
+        var rig = await RigAsync(tamper: true);
+        var accepted = (UploadAccepted)(await rig.Api.CreateUploadAsync(Applicant, [new UploadFile("lossrun-native.pdf", Fixture.Bytes("lossrun-native.pdf"))], "Q-ROLES", null, null)).Body!;
+        var doc = Assert.Single((await ManifestAsync(rig, accepted.UploadId)).Items).DocumentId;
+        var engineer = new Caller("eng-1", Roles.Engineer);
+        var quoteSystem = new Caller("quotesystem", Roles.QuoteSystem);
+        var analytics = new QuoteAnalytics(rig.Runtime);
+        var workbench = new WorkbenchApi(rig.Runtime);
+
+        // Brief 26 Answers 3: everything a reviewer reads; no decision, override, memo or flag push.
+        Assert.Equal(200, (await rig.Api.ListReviewsAsync(engineer, "pending")).Status);
+        Assert.Equal(200, (await rig.Api.GetDocumentAsync(engineer, doc)).Status);
+        Assert.Equal(200, (await workbench.DocumentAuditAsync(engineer, doc)).Status);
+        Assert.Equal(200, (await analytics.QuotePayloadAsync(engineer, "Q-ROLES")).Status);
+        Assert.Equal(403, (await rig.Api.DecideAsync(engineer, doc, new ReviewDecisionRequest(ReviewActions.Accept))).Status);
+        Assert.Equal(403, (await workbench.PushFlagsAsync(engineer, "Q-ROLES", new FlagPushRequest([]))).Status);
+        Assert.Equal(403, (await workbench.MemoAsync(engineer, "Q-ROLES", "json")).Status);
+        Assert.Equal(200, (await new EscalationApi(rig.Runtime).ListAsync(engineer, null, null, null)).Status);
+        Assert.True(((MeView)WorkbenchApi.Me(engineer).Body!) is { CanReview: false, CanRead: true });
+
+        // Brief 25 Answers 2: the quote payload, manifests and integration status; nothing else, nothing that writes.
+        Assert.Equal(200, (await analytics.QuotePayloadAsync(quoteSystem, "Q-ROLES")).Status);
+        Assert.Equal(200, (await rig.Api.GetUploadAsync(quoteSystem, accepted.UploadId)).Status);
+        Assert.Equal(200, (await workbench.IntegrationAsync(quoteSystem, "Q-ROLES")).Status);
+        Assert.Equal(403, (await rig.Api.GetDocumentAsync(quoteSystem, doc)).Status);
+        Assert.Equal(403, (await analytics.FeaturesAsync(quoteSystem, "Q-ROLES", null)).Status);
+        Assert.Equal(403, (await rig.Api.ListReviewsAsync(quoteSystem, "pending")).Status);
+        Assert.Equal(403, (await rig.Api.DecideAsync(quoteSystem, doc, new ReviewDecisionRequest(ReviewActions.Accept))).Status);
+        Assert.Equal(403, (await rig.Api.CreateUploadAsync(quoteSystem, [new UploadFile("x.csv", [1])], "Q-ROLES", null, null)).Status);
+        Assert.Equal(403, (await workbench.QuotesAsync(quoteSystem)).Status);
+    }
+
+    [Fact]
+    public async Task Readiness_follows_field_status_and_a_rejected_document_leaves_the_payload()
+    {
+        // Brief 24 step 2, the review plan's "8 of 10" example: accepted with a hard failure left, the failing fields stay
+        // unresolved (null in the payload, named in readiness); the override resolves them; a rejected document is excluded.
+        var rig = await RigAsync(tamper: true);
+        var analytics = new QuoteAnalytics(rig.Runtime);
+        async Task<JsonObject> Payload() =>
+            JsonNode.Parse(System.Text.Encoding.UTF8.GetString((await analytics.QuotePayloadAsync(Underwriter, "Q-RDY")).Bytes!))!.AsObject();
+
+        var first = (UploadAccepted)(await rig.Api.CreateUploadAsync(Applicant, [new UploadFile("lossrun-native.pdf", Fixture.Bytes("lossrun-native.pdf"))], "Q-RDY", null, "readiness-d1")).Body!;
+        // Idempotency keys give these uploads their own document ids (QuoteAnalytics caches results by id and revision across rigs).
+        var d1 = Assert.Single((await ManifestAsync(rig, first.UploadId)).Items).DocumentId!;
+
+        int d1Periods() => rig.Runtime.RecordStore.GetResultAsync(d1).GetAwaiter().GetResult()!.Document.PolicyPeriods.Count;
+        var waitingPayload = await Payload();
+        var waiting = waitingPayload["readiness"]!;
+        Assert.False(waiting["ready"]!.GetValue<bool>());
+        // Brief 24 Answers 2: the payload is verified-only — a document waiting for review is excluded, none of its claims travel.
+        Assert.Equal("verified-only", waitingPayload["featuresView"]!.GetValue<string>());
+        Assert.Equal("pending-review", Assert.Single(waitingPayload["excluded"]!.AsArray())!["reason"]!.GetValue<string>());
+        // Brief 25: the quote system's columns — every period, a pending one with its reason and its identity nulled.
+        var pendingPeriods = waitingPayload["policyPeriods"]!.AsArray();
+        Assert.Equal(d1Periods(), pendingPeriods.Count);
+        Assert.All(pendingPeriods, p => Assert.Equal("pending-review", p!["excludedReason"]!.GetValue<string>()));
+        var pendingPeriod = pendingPeriods[0]!;
+        Assert.Null(pendingPeriod["effectiveDate"]);
+        Assert.Equal("review-pending", pendingPeriod["fieldStatus"]!["effectiveDate"]!["reason"]!.GetValue<string>());
+        Assert.Empty(waitingPayload["claims"]!.AsArray());
+        Assert.Equal(d1, Assert.Single(waiting["pendingDocuments"]!.AsArray())!["documentId"]!.GetValue<string>());
+
+        Assert.Equal(202, (await rig.Api.DecideAsync(Underwriter, d1, new ReviewDecisionRequest(ReviewActions.Accept, Rationale: "looks right"))).Status);
+        await rig.Orchestrations.Running!.WaitAsync(TimeSpan.FromSeconds(30));
+
+        var accepted = (DocumentResult)(await rig.Api.GetDocumentAsync(Underwriter, d1)).Body!;
+        var unresolved = accepted.FieldStatus!.Where(s => s.Value.Status == FieldStates.Unresolved).ToList();
+        Assert.NotEmpty(unresolved);
+        Assert.Contains(accepted.FieldStatus!, s => s.Value.Status == FieldStates.Approved);
+        Assert.All(unresolved, s => Assert.StartsWith("R-", s.Value.Reason));
+        var payload = await Payload();
+        var readiness = payload["readiness"]!;
+        Assert.False(readiness["ready"]!.GetValue<bool>());
+        Assert.Empty(readiness["pendingDocuments"]!.AsArray());
+        Assert.Equal(unresolved.Count, readiness["blockingFieldCount"]!.GetValue<int>());
+        var claimPath = unresolved.Select(s => s.Key).First(k => k.StartsWith("policyPeriods[0].claims[0].", StringComparison.Ordinal));
+        var claim0 = payload["claims"]!.AsArray().Single(c => c!["id"]!.GetValue<string>() == $"{d1}/0/0")!;
+        var field = claimPath["policyPeriods[0].claims[0].".Length..];
+        Assert.Equal(FieldStates.Unresolved, claim0["fieldStatus"]![field]!["status"]!.GetValue<string>());
+        Assert.Null(field.Split('.').Aggregate((JsonNode?)claim0, (n, part) => n?[part]));
+        Assert.NotNull(claim0["claimNumber"]);
+        // The payload's features are the verified-only snapshot (the R-10 values left out); the Analytics view keeps them.
+        static string Json(ApiResult r) => System.Text.Encoding.UTF8.GetString(r.Bytes!);
+        var verifiedFeatures = JsonNode.Parse(Json(await analytics.FeaturesAsync(Underwriter, "Q-RDY", "verified-only")))!;
+        Assert.Equal(payload["features"]!["adjusted"]!.ToJsonString(), verifiedFeatures.ToJsonString());
+        Assert.NotEqual(verifiedFeatures["inputsHash"]!.GetValue<string>(), JsonNode.Parse(Json(await analytics.FeaturesAsync(Underwriter, "Q-RDY", "adjusted")))!["inputsHash"]!.GetValue<string>());
+
+        // The fix the tampered fixture needs (the printed subtotal) resolves every remaining failure: the quote is ready.
+        var fix = await new DocumentCommands(rig.Runtime).OverrideAsync(Underwriter, d1, new OverrideRequest(
+            [new FieldOverride("policyPeriods[0].subtotals.medical.paid", JsonDocument.Parse("9200").RootElement, "printed subtotal mis-read; 8,000 + 1,200")], "subtotal"));
+        Assert.Equal(200, fix.Status);
+        Assert.True((await Payload())["readiness"]!["ready"]!.GetValue<bool>());
+
+        // A second document on the quote, rejected: out of claims, listed in excluded[] with its revision, never blocking.
+        var second = (UploadAccepted)(await rig.Api.CreateUploadAsync(Applicant, [new UploadFile("lossrun2-native.pdf", Fixture.Bytes("lossrun2-native.pdf"))], "Q-RDY", null, "readiness-d2")).Body!;
+        var d2 = Assert.Single((await ManifestAsync(rig, second.UploadId)).Items).DocumentId!;
+        Assert.False((await Payload())["readiness"]!["ready"]!.GetValue<bool>()); // d2 waits for its format confirmation
+        await rig.Api.DecideAsync(Underwriter, d2, new ReviewDecisionRequest(ReviewActions.Reject, Rationale: "another account's run"));
+        await rig.Orchestrations.Running!.WaitAsync(TimeSpan.FromSeconds(30));
+
+        payload = await Payload();
+        Assert.DoesNotContain(payload["claims"]!.AsArray(), c => c!["id"]!.GetValue<string>().StartsWith(d2 + "/", StringComparison.Ordinal));
+        Assert.DoesNotContain(payload["documents"]!.AsArray(), d => d!["documentId"]!.GetValue<string>() == d2);
+        var excluded = Assert.Single(payload["excluded"]!.AsArray())!;
+        Assert.Equal((d2, "rejected", 2), (excluded["documentId"]!.GetValue<string>(), excluded["reason"]!.GetValue<string>(), excluded["revision"]!.GetValue<int>()));
+        Assert.True(payload["readiness"]!["ready"]!.GetValue<bool>());
+        Assert.Equal(d2, Assert.Single(payload["readiness"]!["rejectedDocuments"]!.AsArray())!["documentId"]!.GetValue<string>());
+        var periods = payload["policyPeriods"]!.AsArray();
+        Assert.Contains(periods, p => p!["documentId"]!.GetValue<string>() == d2 && p["excludedReason"]!.GetValue<string>() == "rejected");
+        Assert.Contains(periods, p => p!["documentId"]!.GetValue<string>() == d1 && p["excludedReason"] is null && p["effectiveDate"] is not null);
+        Assert.DoesNotContain(await rig.Runtime.RecordStore.DocumentsInScopeAsync(ChatScopes.Quote, "Q-RDY", null), d => d.DocumentId == d2);
+    }
+
+    [Fact]
+    public async Task A_learn_exhausted_document_creates_exactly_one_escalation_and_one_event()
+    {
+        var rig = await RigAsync();
+        rig.Model.Reply = "{}";
+        var accepted = (UploadAccepted)(await rig.Api.CreateUploadAsync(Applicant, [new UploadFile("lossrun2-native.pdf", Fixture.Bytes("lossrun2-native.pdf"))], null, null, null)).Body!;
+        var item = Assert.Single((await ManifestAsync(rig, accepted.UploadId)).Items);
+        Assert.Equal("Review", item.RoutingTier);
+
+        var escalation = Assert.Single(await rig.Runtime.RecordStore.ListEscalationsAsync());
+        Assert.Equal((EscalationReasons.LearnExhausted, 1, EscalationStatuses.New, "learn"), (escalation.ReasonCode, escalation.Count, escalation.Status, escalation.TraceSummary.Step));
+        Assert.Equal([item.DocumentId], escalation.DocumentIds);
+        Assert.StartsWith("fp:", escalation.FormatFingerprint, StringComparison.Ordinal);
+        var events = (await rig.Runtime.RecordStore.OutboxAsync(null, 100)).Where(o => o.Kind.StartsWith("escalation.", StringComparison.Ordinal)).ToList();
+        Assert.Equal(OutboxKinds.EscalationRaised, Assert.Single(events).Kind);
+
+        // The same document again (a retried activity, the sweep) is not a second occurrence.
+        var again = await new EscalationService(rig.Runtime).RaiseAsync(EscalationTriggers.ForDocument(EscalationReasons.LearnExhausted,
+            (await rig.Runtime.RecordStore.GetResultAsync(item.DocumentId))!, DateTimeOffset.UtcNow, [], "learn"), LossRun.Data.Actor.System);
+        Assert.Equal((1, 1), (again!.Count, again.Version));
+
+        // A reviewer flags it; the queue lists both, and only triage roles see it.
+        var api = new EscalationApi(rig.Runtime);
+        Assert.Equal(201, (await api.FlagAsync(Underwriter, item.DocumentId, new FlagRequest("totals look doubled"))).Status);
+        Assert.Equal(403, (await api.ListAsync(Underwriter, null, null, null)).Status);
+        var manager = new Caller("mgr-1", Roles.UWManager);
+        Assert.Equal(2, ((IReadOnlyList<Escalation>)(await api.ListAsync(manager, "open", null, null)).Body!).Count);
+        Assert.Equal(400, (await api.SetStatusAsync(manager, escalation.Id, new EscalationStatusRequest("resolved", " "))).Status);
+        Assert.Equal(200, (await api.SetStatusAsync(manager, escalation.Id, new EscalationStatusRequest("investigating", "looking at the learn trace"))).Status);
+        Assert.Equal(400, (await api.CreateTuningItemAsync(manager, escalation.Id, new TuningItemRequest("z", "x"))).Status);
+        Assert.Equal(201, (await api.CreateTuningItemAsync(manager, escalation.Id, new TuningItemRequest("b", "two-line records the grammar cannot express"))).Status);
+        var tuning = Assert.Single((IReadOnlyList<TuningItem>)(await api.TuningItemsAsync(manager)).Body!);
+        Assert.Equal(("b", escalation.Id), (tuning.Category, tuning.EscalationId));
+        Assert.Equal(tuning.Id, (await rig.Runtime.RecordStore.GetEscalationAsync(escalation.Id))!.TuningItemRef);
+        var audit = (await rig.Runtime.RecordStore.AuditTrailAsync(null, null, 200)).Entries.Select(e => e.Action).ToList();
+        Assert.Contains("escalation.raised", audit);
+        Assert.Contains("escalation.status", audit);
+        Assert.Contains("escalation.tuning-item", audit);
     }
 
     [Fact]

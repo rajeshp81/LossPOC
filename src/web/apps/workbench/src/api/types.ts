@@ -32,6 +32,10 @@ export interface Claim {
   litigationFlag?: boolean | null;
   cumulativeTrauma?: boolean | null;
   jurisdictionState?: string | null;
+  /** ADR 0022: recorded for reporting only, without financials (census-only status, incident indicator). */
+  reportOnly?: boolean | null;
+  /** ADR 0020 amendment: on a kept row only, why it was kept, not extracted. */
+  keptReason?: string | null;
 }
 
 export interface Totals {
@@ -42,14 +46,24 @@ export interface Totals {
   medical?: Money | null;
   expense?: Money | null;
   total?: Money | null;
+  recoverySubrogation?: number | null;
+  /** ADR 0017: recoveries other than subrogation, by kind. */
+  recoveries?: { deductible?: number | null; reinsurance?: number | null; sif?: number | null; other?: number | null } | null;
 }
 
 export interface PolicyPeriod {
   policyNumber?: string | null;
   effectiveDate?: string | null;
   expirationDate?: string | null;
+  /** ADR 0017: policyTerm | fiscalYear | reportYear | accidentYear | calendarYear. */
+  periodKind?: string | null;
+  periodLabel?: string | null;
+  /** ADR 0016: the period prints a "no losses" statement. */
+  noLossesStatement?: boolean;
   detailLevel?: string | null;
   claims: Claim[];
+  /** ADR 0020 amendment: rows of another line of business, kept, not extracted; never in claims or totals. */
+  keptRows?: Claim[] | null;
   subtotals?: Totals | null;
 }
 
@@ -64,6 +78,10 @@ export interface LineageRecord {
   formatId?: string | null;
   formatVersion?: string | null;
   confidence?: number | null;
+  /** ADR 0018: position of the value in a stacked cell; null for the whole cell. */
+  part?: number | null;
+  /** Brief 31 Answers 1: a repair applied to the printed text, e.g. "ocrRepair: l→I"; sourceText stays what was printed. */
+  repair?: string | null;
 }
 
 export interface LossRunDocument {
@@ -71,8 +89,16 @@ export interface LossRunDocument {
   carrierName?: string | null;
   insuredName?: string | null;
   valuationDate?: string | null;
+  /** Brief 23 Answers 2: printed, or submission when the run prints none (R-32). */
+  valuationDateSource?: string | null;
   reportRunDate?: string | null;
   expenseTreatment?: string | null;
+  /** ADR 0018: what the printed totals sum (allComponents | indemnityMedical). */
+  totalComposition?: string | null;
+  /** Brief 19 follow-up: components the run prints no column for, e.g. { medical: { present: false } }. */
+  componentPresence?: { indemnity?: { present: boolean } | null; medical?: { present: boolean } | null; expense?: { present: boolean } | null } | null;
+  /** ADR 0018 / R-28: a "no losses" statement no policy period could take. */
+  unattributedNoLossesStatement?: boolean;
   policyPeriods: PolicyPeriod[];
   reportTotals?: Totals | null;
   lineage?: Record<string, LineageRecord> | null;
@@ -163,6 +189,16 @@ export interface ManifestItem {
   claimCount?: number | null;
   costUsd?: number | null;
   reviewKind?: string | null;
+  /** ADR 0020 amendment: the document's rows of another line of business, kept, not extracted. */
+  keptRows?: KeptRowItem[] | null;
+}
+
+export interface KeptRowItem {
+  claimNumber?: string | null;
+  policyNumber?: string | null;
+  reason: string;
+  page?: number | null;
+  totalIncurred?: number | null;
 }
 
 export interface UploadManifest {
@@ -214,9 +250,15 @@ export interface ReviewItem {
   reopened?: boolean;
 }
 
+/**
+ * Brief 30 item 3: typed by the canonical field type — number (money, counts), string (identifiers, text, enums; a
+ * digit-only claim number stays a string), boolean (flags), "yyyy-MM-dd" (dates), { code, codeSystem } (*.code fields).
+ */
+export type OverrideValue = number | string | boolean | { code: string; codeSystem: string };
+
 export interface FieldOverride {
   fieldPath: string;
-  newValue: unknown;
+  newValue: OverrideValue;
   rationale: string;
 }
 
@@ -225,6 +267,54 @@ export interface ReviewDecisionRequest {
   overrides?: FieldOverride[];
   promoteToFormat?: boolean;
   rationale?: string;
+  /** ADR 0019, confirm-format reviews: a decision per learned alias; the ones not listed are accepted with the format. */
+  aliases?: AliasDecision[];
+  /** Brief 34 A3: changes to the document's format the reviewer confirms; today only { "periods.fillDown": true }. */
+  formatChanges?: Record<string, boolean | string>;
+}
+
+/** ADR 0019: a reviewer's decision on one learned alias in the confirm-format review. */
+export interface AliasDecision {
+  header: string;
+  canonicalField: string;
+  action: "accept" | "edit" | "reject";
+  newField?: string;
+}
+
+/** One verification of a learned alias: a document whose spec maps it verified (learn published or replay accepted). */
+export interface AliasEvidence {
+  documentId: string;
+  formatRef: string;
+  route: "learn" | "replay" | string;
+  totalsTie?: boolean | null;
+  atUtc: string;
+}
+
+/** GET /glossary/aliases (ADR 0019): a learned glossary alias, its lifecycle and evidence. */
+export interface LearnedAlias {
+  id?: string | null;
+  header: string;
+  canonicalField: string;
+  status: "candidate" | "active" | "retired" | string;
+  carrierName: string;
+  formatId: string;
+  formatVersion: string;
+  firstSeenDocumentId: string;
+  firstSeenUtc: string;
+  learnedBy: { model: string; modelVersion?: string | null; promptVersion: string };
+  confidence: number;
+  totalsTie?: boolean | null;
+  verificationGate?: string | null;
+  evidence: AliasEvidence[];
+  reviewedBy?: string | null;
+  activatedBy?: string | null;
+  activatedUtc?: string | null;
+  activationReason?: string | null;
+  retiredBy?: string | null;
+  retiredUtc?: string | null;
+  retiredReason?: string | null;
+  retiredAuditEventId?: string | null;
+  editedFrom?: string | null;
 }
 
 export interface FormatSummary {
@@ -243,8 +333,11 @@ export interface FormatSummary {
 
 export interface MeView {
   userId: string;
-  role: "Applicant" | "Underwriter" | "UWManager" | "Admin";
+  role: "Applicant" | "Underwriter" | "UWManager" | "Admin" | "Engineer" | "QuoteSystem";
+  /** Decides reviews, overrides values, acts on quotes. */
   canReview: boolean;
+  /** Brief 26: reads what a reviewer reads (also true for Engineer, who cannot decide). */
+  canRead?: boolean;
 }
 
 export interface QuoteSummary {
@@ -273,6 +366,10 @@ export interface QuoteContext {
   lastDayWorked?: string | null;
   updatedAt?: string | null;
   updatedBy?: string | null;
+  /** Brief 29: the effective date of the policy being quoted (R-15). */
+  targetPolicyEffectiveDate?: string | null;
+  /** Brief 29: the policy years the submission asks for (R-25). */
+  requestedPolicyYears?: number[] | null;
 }
 
 export interface AuditTrailEntry {
@@ -338,13 +435,30 @@ export interface ClaimsPayload {
   perClaimFlags: { claimId: string; flags: string[] }[];
 }
 
+/** Brief 24 step 2: quote readiness (openapi Readiness). */
+export interface QuoteReadiness {
+  ready: boolean;
+  blockingFields: { documentId: string; fieldPath: string; status: "unresolved"; reason?: string | null }[];
+  blockingFieldCount: number;
+  rejectedDocuments: { documentId: string; revision: number; reason: string }[];
+  pendingDocuments: { documentId: string; revision: number; reviewState: string }[];
+}
+
 /** GET /quotes/{id}/quote-payload (v2) — the documents list is what the Analytics footer needs. */
 export interface QuotePayloadV2 {
   quoteId: string;
+  /** Brief 24 step 3 (ADR 0024): the quote revision the payload reflects (ETag "q-<n>"); absent on captures made before brief 24. */
+  quoteRevision?: number;
+  /** Brief 24 Answers 2: "verified-only" — the payload never carries an unverified value. */
+  featuresView?: string;
   catalogVersion: string;
   valuationDate?: string | null;
   documents: { documentId: string; uploadId: string; revision: number; carrierName?: string | null; insuredName?: string | null; valuationDate?: string | null; formatRef?: string | null; routingTier?: string | null; reviewState?: string | null; claimCount: number }[];
   claims: (Claim & { id: string; policyNumber?: string | null; flags: string[] })[];
+  /** Brief 24 step 2: whether every value is approved; absent on captures made before brief 24. */
+  readiness?: QuoteReadiness;
+  /** Rejected documents: out of claims, features and periods. */
+  excluded?: { documentId: string; uploadId: string; revision: number; reason: "rejected"; claimCount: number }[];
   lineage: { documents: number; pendingReview: number; overrides: { id: string; documentId: string; fieldPath: string; oldValue?: string | null; newValue?: string | null; rationale?: string | null; userId?: string | null; atUtc?: string | null }[] };
 }
 
@@ -417,6 +531,8 @@ export interface ChatTurnResult {
   usage: ChatTurnUsage;
   at: string;
   invalidCitations?: string[] | null;
+  /** Brief 24 step 5: names, dates or quotations in the answer no tool returned this turn (fact guard). */
+  unverified?: string[] | null;
   /** Set when a per-turn cap (6 tool calls, 12 document chunks) stopped a tool. */
   capNote?: string | null;
 }
@@ -428,4 +544,48 @@ export interface ChatWorkspace {
   createdAt: string;
   expiresAt: string;
   deletedAt?: string | null;
+}
+
+/** Brief 26 (ADR 0025): an engineering escalation — one per (reasonCode, formatFingerprint). The trace holds identifiers and counts only. */
+export interface EscalationTrace {
+  ruleIds: string[];
+  reasons: string[];
+  counts: Record<string, number>;
+  step?: string | null;
+  exceptionType?: string | null;
+}
+
+export type EscalationStatus = "new" | "investigating" | "resolved" | "wont-fix";
+
+export interface Escalation {
+  id: string;
+  reasonCode: string;
+  formatFingerprint: string;
+  formatRef?: string | null;
+  carrier?: string | null;
+  documentIds: string[];
+  uploadIds: string[];
+  firstSeen: string;
+  lastSeen: string;
+  count: number;
+  traceSummary: EscalationTrace;
+  status: EscalationStatus;
+  resolutionNote?: string | null;
+  tuningItemRef?: string | null;
+  version: number;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface TuningItem {
+  id: string;
+  category: string;
+  escalationId: string;
+  reasonCode: string;
+  formatFingerprint: string;
+  formatRef?: string | null;
+  documentIds: string[];
+  note: string;
+  createdAt: string;
+  createdBy: string;
 }

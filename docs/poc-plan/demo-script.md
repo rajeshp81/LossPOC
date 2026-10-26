@@ -14,7 +14,7 @@ Everything shown is synthetic. No client document is used.
 |---|---|---|---|
 | 0:00–1:30 | Opening: what the build is | Upload (empty) | live |
 | 1:30–6:30 | **Moment 1: format memory** | Upload → Formats | live |
-| 6:30–13:30 | **Moment 2: lineage thread and audited correction** | Document → Review → Audit trail | live |
+| 6:30–13:30 | **Moment 2: lineage thread and audited correction**, then the quote system fills (Integration) | Document → Review → Audit trail → quote-system page | live |
 | 13:30–18:30 | Use Case 2: the large account, what-if, CT, memo, quote system | Analytics | live |
 | 18:30–21:30 | Chat with citations | Chat | live |
 | 21:30–24:00 | Cost and governance close | Costs → Formats | live |
@@ -68,10 +68,28 @@ Everything shown is synthetic. No client document is used.
 | 2 | Click **8,000.00** (WC-22-0001, Medical · Paid). Keyboard: Tab to the ledger, arrows to the cell, Enter | A thread to the highlighted "8,000.00" on the page. The panel shows the printed text, confidence, page and position, format `synthetic-mutual-pdf@5`, extractor *Replay*, and the rules that read the value | **"Every number knows where it came from: page, box, format version, confidence, and which validations it passed."** |
 | 3 | Panel → **Trace whole row**, or Enter on **WC-22-0001** | A 50/50 split; threads fan out to every printed value; the strip reads "Row WC-22-0001 · 11 values traced" | "The whole claim at once." |
 | 4 | Press **→** three times, then **Esc** | The strip steps through the values; Esc closes and returns focus to the cell | "All of this works from the keyboard and with a screen reader. The thread is decoration; the panel carries the facts." |
-| 5 | Nav rail → **Review** → *Documents needing review* → the `Q-DEMO-<date>` bad-total document | The printed subtotal **9,300.00** is outlined in red, and the totals check reads "off by 100.00" | "Here the carrier's own subtotal is wrong. We don't silently fix it." |
+| 5 | Nav rail → **Review** → *Documents needing review* → the `Q-DEMO-<date>` bad-total document | The printed subtotal **9,300.00** is outlined in red, the totals check reads "off by 100.00", and the decision offers **Accept extracted values** and **Reject document** | "Here the carrier's own subtotal is wrong. We don't silently fix it." |
 | 6 | In the totals check, click **9,300.00** under *Medical paid* | The thread goes to the printed subtotal; the panel shows R-10 / R-26 failing and **Correct this value** | |
-| 7 | New value `9,200.00`. Rationale: "Printed subtotal misprint; rows sum to 8,000 + 1,200". Click **Add to decision** | *Audit entries that will be recorded*: field, old → new, user, role, rationale | "Before anything is saved, you see exactly what goes into the audit trail." |
-| 8 | **Save 1 override** | The **Audit trail** tab: the override and the decision, each with a lock and "ledger tx …", under *Append-only SQL ledger table* | **"Every correction is an append-only, tamper-evident ledger entry: who, when, old, new, why. The database itself refuses an update or delete on it."** |
+| 7 | New value `9,200.00`. Rationale: "Printed subtotal misprint; rows sum to 8,000 + 1,200". Click **Add to decision** | *Audit entries that will be recorded*: field, old → new, user, role, rationale. The buttons change to **Save changes and approve**, **Reset changes**, **Reject document**; *Accept extracted values* is gone | "Before anything is saved, you see exactly what goes into the audit trail. Once you change something, approving as extracted is no longer on offer." |
+| 8 | **Save changes and approve** | "Saved 1 change and approved. Revision 2." Then the **Audit trail** tab: *Override* and *Saved changes and approved*, each with a lock and "ledger tx …", under *Append-only SQL ledger table* | **"Every correction is an append-only, tamper-evident ledger entry: who, when, old, new, why. The database itself refuses an update or delete on it."** Optional: type a value in another cell, click away (a *Draft* chip marks it), then **Reset changes** and **Undo** within 5 s |
+
+### Moment 2, continued: Integration — the quote system fills (inside Moment 2's time, about 90 s)
+
+Before the demo: open a second browser window on the mock quote system's page for the demo quote, `https://<mock host>/api/ui/loss-information?quote=<quote>&code=<the mock's function key>`, beside the workbench. It updates on its own (server-sent events). Use a quote whose upload is waiting for its review.
+
+| # | Click / key | What the room sees | Say |
+|---|---|---|---|
+| 1 | Point at the quote-system window | "Loss Information": one column per policy period, newest left. The pending document's column says *Waiting for review*, every amount *Needs input*. Badge *Quote revision 1*, *n fields need input* | "This is the policy system's prior-insurance screen. It only shows what the integration has delivered, and nothing unverified." |
+| 2 | Tab to a *Needs input* cell | Its reason appears ("the document is waiting for review"; or "validation rule R-10 still fails") | "Every gap says why, for the keyboard and the screen reader too, not just a colour." |
+| 3 | In the workbench, finish the review: **Save changes and approve** (Moment 2 step 8) | Within a few seconds the quote-system column fills: dates, carrier, policy number, incurred, expense, claim counts. The badge goes to *Quote revision 2* | "The approval was one transaction. It bumped the quote's revision and queued the payload command with it. The quote system fetched revision 2 and filled the column." |
+| 4 | Open **Integration** at the bottom of the quote-system page | Last command id (the outbox id), idempotency key, *Quote revision received 2*, last event `lossrun.quote.revised (revision 2)` | "Idempotent by key, ordered by revision: an older command that arrives late is refused, so the screen can never go backwards." |
+| 5 | Point at *Total premium / payroll / Ex-Mod* | *not from loss run* | "We never fill what a loss run does not print." |
+| 6 | Upload `src/TestShared/fixtures/lossrun-export-dated.csv` to a second demo quote with **Valuation date** `2024-06-30` (brief 25 Answers 3: it prints the policy term on every row; it replays the hand spec `synthetic-mutual-csv-dated@1`, no model call), with that quote's page open | Both policy columns fill at once, newest left, with effective and expiration dates; *Quote revision 1*, ready | "When the loss run says it, the quote system has it, with no human step." |
+| 7 | Upload the plain `lossrun-export.csv` to a third quote, page open | The columns fill in the order the export lists them; the header says *Effective date needs input*, and the date and valuation rows show *Needs input* (R-33) | "And when the loss run doesn't say, the quote system knows exactly what is still unverified, instead of guessing." |
+
+Keep this line in the script: **revision 2 appeared on the open page one second after the decision** (the brief 25 live check). That is the integration moment.
+
+**Fallback (offline).** Open the same page with `?replay=1` (on the mock host, `/api/ui/loss-information?quote=Q-DEMO-REPLAY&replay=1`; or from the demo pack with no network, `http://localhost:4173/quote-system/loss-information.html?quote=Q-DEMO-REPLAY&replay=1`). The page plays revision 1, then fills revision 2 six seconds later, with a *Replay (recorded)* badge. Say "this is the recorded run of the same step".
 
 ## 13:30–18:30 Use Case 2: analytics on the large account
 

@@ -41,9 +41,10 @@ public class ChatServiceTests
         var outcome = await f.Service(model).RunTurnAsync("uw-1", Roles.Underwriter, new ChatTurnRequest(ChatScopes.Quote, "Everything?", QuoteA));
 
         var r = outcome.Result!;
-        Assert.Equal(7, r.ToolTrace.Count); // 3 searches (the third cut to 0 chunks) + 3 claim queries + the refused 7th, all traced
+        var calls = r.ToolTrace.Where(t => t.Tool != ChatMemory.LastResultTool).ToList(); // brief 24: plus the turn's last-result entry
+        Assert.Equal(7, calls.Count); // 3 searches (the third cut to 0 chunks) + 3 claim queries + the refused 7th, all traced
         Assert.Equal(1, r.ToolTrace.Count(t => t.Note?.Contains("chunk cap") == true));
-        Assert.Contains("tool-call cap", r.ToolTrace[^1].Note);
+        Assert.Contains("tool-call cap", calls[^1].Note);
         Assert.True(r.ToolTrace.Where(t => t.Tool == "search_documents").Sum(t => t.Results) <= ChatTools.MaxChunksPerTurn);
         Assert.Contains("chunk cap reached", r.CapNote); // the first cap hit names the turn's note
         Assert.Contains(model.ToolResultsSeen, x => x.Contains("cap reached"));

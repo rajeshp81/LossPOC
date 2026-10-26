@@ -16,8 +16,8 @@ The sections follow Microsoft's Responsible AI Impact Assessment template: syste
 
 | Intended use | Stakeholders | Fitness for purpose (evidence) | Oversight model |
 |---|---|---|---|
-| UC1: extract loss-run claims for quoting | Underwriters, UW assistants, applicants (upload only) | Synthetic corpus v3, by input type: delivered key-field accuracy 100.0 % on native recurring, XLSX/CSV and scans ≥ 300 dpi, with CIs. First-seen native PDF 100.0 % [98.8–100.0 %] (n = 5). Faxes and narrative statements are always reviewed (`acceptance-table.md`) | Human in the loop on exceptions: a review queue, override with rationale, confirm-new-format |
-| UC2: account analytics, what-if, pricing memo | Underwriters, UW managers | 41/41 catalog metrics within tolerance against truth on 224 delivered documents. The engine and its browser twin are byte-identical (ADR 0011) | Human decides. Metrics show "not measurable" with a reason rather than a guess |
+| UC1: extract loss-run claims for quoting | Underwriters, UW assistants, applicants (upload only) | Synthetic corpus v5 (the run the prompt gate holds), by input type: delivered key-field accuracy 100.0 % on native recurring, XLSX/CSV and scans ≥ 300 dpi, with CIs; 0 wrong of 179,409 delivered values. First-seen native PDF 100.0 % [98.8–100.0 %] (n = 5, corpus v3 study). Faxes and narrative statements are always reviewed (`acceptance-table.md`) | Human in the loop on exceptions: a review queue, override with rationale, confirm-new-format |
+| UC2: account analytics, what-if, pricing memo | Underwriters, UW managers | 42/42 catalog metrics within tolerance against truth on 252 delivered documents. The engine and its browser twin are byte-identical (ADR 0011) | Human decides. Metrics show "not measurable" with a reason rather than a guess |
 | Chat over the quote's documents and record | Underwriters (any scope); applicants (own workspace only) | 30-question numeric eval (ADR 0013); text-answer eval 10/10 rubric with 0 fabrications (`docs/poc-plan/closeout/README.md`). 0 leaks in 11 leakage tests and in the live probes | Answers are cited. "Not in these documents" is an allowed answer. Scope is enforced by the system, not the model |
 | Quote-system integration | Quote system, underwriters | Outbox → Service Bus / Event Grid, exactly-once delivery verified (ADR 0014) | Pushes are explicit user actions with a rationale, and audited |
 
@@ -41,7 +41,7 @@ The sections follow Microsoft's Responsible AI Impact Assessment template: syste
 
 - **Training data: none.** No model is trained or fine-tuned (a hard constraint of the POC). Format specs are learned per carrier from the document itself and verified before use.
 - **Evaluation data:**
-  - Synthetic corpus v3 (302 documents, `corpus-gen-0.3.0`, seed 8). Truth is generated, so no labelling is needed.
+  - Synthetic corpus v5 (332 documents, `corpus-gen-0.9.0`, seed 8). Truth is generated, so no labelling is needed.
   - The production evaluation is the sealed blind set from State Fund's keyed archive (`sealed-set-protocol.md`).
 - **Data residency:** Azure Data Zone (US) model deployments. Storage, SQL and Search are in the State Fund tenant.
 - **Retention:**

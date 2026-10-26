@@ -87,7 +87,7 @@ public class GateRefinementTests
     {
         var gate = LearnGate.Default;
 
-        Assert.Equal("learn-gate-0.1.0", gate.Version);
+        Assert.Equal("learn-gate-0.3.0", gate.Version);
         Assert.Equal(11, gate.RequiredFields.Count);
         Assert.True(gate.FileKinds["pdf"].RequirePrintedTotals);
         Assert.Equal(0.8, gate.FileKinds["spreadsheet"].MinCoverage);

@@ -31,7 +31,8 @@ public static partial class AccountBuilder
         string? valuation = null;
         foreach (var d in documents.OrderBy(d => d.DocumentId, StringComparer.Ordinal))
         {
-            var doc = view == AsReported ? Revert(d.Current, d.Overrides) : d.Current;
+            var unrevertable = new HashSet<string>(StringComparer.Ordinal);
+            var doc = view == AsReported ? Revert(d.Current, d.Overrides, unrevertable) : d.Current;
             if (doc.ValuationDate is { } v && (valuation is null || string.CompareOrdinal(Iso(v), valuation) > 0))
             {
                 valuation = Iso(v);
@@ -50,7 +51,8 @@ public static partial class AccountBuilder
             {
                 if (ClaimPath().Match(o.FieldPath) is { Success: true } m)
                 {
-                    overrides.Add(new OverrideRef(o.Id, $"{d.DocumentId}/{m.Groups["p"].Value}/{m.Groups["c"].Value}", m.Groups["field"].Value));
+                    overrides.Add(new OverrideRef(o.Id, $"{d.DocumentId}/{m.Groups["p"].Value}/{m.Groups["c"].Value}", m.Groups["field"].Value,
+                        unrevertable.Contains(o.FieldPath) ? true : null));
                 }
             }
         }
@@ -78,7 +80,7 @@ public static partial class AccountBuilder
             c.NatureOfInjury?.Code ?? c.NatureOfInjury?.Text, c.CauseOfInjury?.Code ?? c.CauseOfInjury?.Text, c.PartOfBody?.Code ?? c.PartOfBody?.Text,
             c.TypeOfLossCode, c.AccidentDescription, c.LitigationFlag, c.CumulativeTrauma,
             c.JurisdictionState ?? doc.JurisdictionState, c.LineOfBusiness,
-            ip, ir, mp, mr, ep, er, Cents(c.RecoverySubrogation), Iso(c.LastDayWorked));
+            ip, ir, mp, mr, ep, er, Cents(c.RecoverySubrogation), Iso(c.LastDayWorked), c.ReportOnly);
     }
 
     private static (long Paid, long Reserve) Component(MoneyTriplet? t)
@@ -93,7 +95,8 @@ public static partial class AccountBuilder
     private static string? Iso(DateOnly? d) => d?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     /// <summary>The document with each overridden field set back to the value before its first override.</summary>
-    public static LossRunDocument Revert(LossRunDocument current, IReadOnlyList<OverrideRecord> overrides)
+    /// <param name="unrevertable">Brief 32 item 5: receives the paths whose stored old value is not a value of the field's type; they keep the current value.</param>
+    public static LossRunDocument Revert(LossRunDocument current, IReadOnlyList<OverrideRecord> overrides, ISet<string>? unrevertable = null)
     {
         if (overrides.Count == 0)
         {
@@ -104,13 +107,16 @@ public static partial class AccountBuilder
         node.Remove("lineage");
         foreach (var first in overrides.GroupBy(o => o.FieldPath).Select(g => g.OrderBy(o => o.AtUtc).ThenBy(o => o.Id, StringComparer.Ordinal).First()))
         {
-            SetPath(node, first.FieldPath, first.OldValue);
+            if (!SetPath(node, first.FieldPath, first.OldValue))
+            {
+                unrevertable?.Add(first.FieldPath);
+            }
         }
 
         return node.Deserialize<LossRunDocument>(CanonicalJson.Options)!;
     }
 
-    private static void SetPath(JsonObject root, string path, string? value)
+    private static bool SetPath(JsonObject root, string path, string? value)
     {
         JsonNode? node = root;
         var parts = path.Split('.');
@@ -121,16 +127,20 @@ public static partial class AccountBuilder
             var obj = node as JsonObject;
             if (obj is null)
             {
-                return;
+                return true;
             }
 
             if (i == parts.Length - 1 && indexes.Count == 0)
             {
-                obj[name] = value is null ? null
-                    : NumberText().IsMatch(value) ? JsonValue.Create(decimal.Parse(value, NumberStyles.Number, CultureInfo.InvariantCulture))
-                    : bool.TryParse(value, out var b) ? JsonValue.Create(b)
-                    : JsonValue.Create(value);
-                return;
+                // Brief 30 item 3: by the field's declared type, never by the text's shape (a digit-only claim number stays a string).
+                // Brief 32 item 5: a stored value that is not of that type leaves the field as it is (and is reported), never a 500.
+                if (!OverrideTypes.TryFromStoredText(path, value, out var typed))
+                {
+                    return false;
+                }
+
+                obj[name] = typed;
+                return true;
             }
 
             if (obj[name] is null)
@@ -144,11 +154,10 @@ public static partial class AccountBuilder
                 node = (node as JsonArray)?[index];
             }
         }
+
+        return true;
     }
 
     [GeneratedRegex(@"^policyPeriods\[(?<p>\d+)\]\.claims\[(?<c>\d+)\]\.(?<field>.+)$")]
     private static partial Regex ClaimPath();
-
-    [GeneratedRegex(@"^-?\d+(\.\d+)?$")]
-    private static partial Regex NumberText();
 }

@@ -11,7 +11,7 @@ export interface Step {
 
 /**
  * Classified → Layout → Format match → Extracted → Validated → Ready (design-brief §4). One polite live region per row
- * announces each step change once ("amtrust-loss-run.pdf: Validated"), never the whole list.
+ * announces each step change once ("example-carrier-loss-run.pdf: Validated"), never the whole list.
  */
 export function ProcessingStepper({ steps, name }: { steps: Step[]; name: string }) {
   const active = steps.find((s) => s.state === "active") ?? [...steps].reverse().find((s) => s.state === "done");

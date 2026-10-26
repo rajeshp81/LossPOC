@@ -9,7 +9,7 @@ import { useMe } from "./api/queries.ts";
 function Home() {
   const me = useMe();
   if (!me.data) return null;
-  return <Navigate to={me.data.canReview ? "/analytics" : "/upload"} replace />;
+  return <Navigate to={(me.data.canRead ?? me.data.canReview) ? "/analytics" : "/upload"} replace />;
 }
 
 const root = createRootRoute({ component: Shell });
@@ -31,6 +31,7 @@ const routes = [
   createRoute({ getParentRoute: () => root, path: "/chat", component: lazyRouteComponent(() => import("./screens/Chat.tsx"), "ChatScreen") }),
   createRoute({ getParentRoute: () => root, path: "/costs", component: lazyRouteComponent(() => import("./screens/Costs.tsx"), "CostsScreen") }),
   createRoute({ getParentRoute: () => root, path: "/formats", component: lazyRouteComponent(() => import("./screens/Formats.tsx"), "FormatsScreen") }),
+  createRoute({ getParentRoute: () => root, path: "/escalations", component: lazyRouteComponent(() => import("./screens/Escalations.tsx"), "EscalationsScreen") }),
 ];
 
 export const router = createRouter({ routeTree: root.addChildren(routes), defaultPreload: "intent" });

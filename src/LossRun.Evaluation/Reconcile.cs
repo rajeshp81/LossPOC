@@ -22,29 +22,72 @@ namespace LossRun.Evaluation;
 /// </summary>
 public static class Reconcile
 {
-    /// <summary>A reconciled AI line: billed meter name fragments ↔ the metered quantity (in the bill's unit) and cost.</summary>
-    private sealed record Line(string Name, string Service, Func<string, bool> Bills, decimal BillUnit, Func<IReadOnlyList<UsageEvent>, decimal> Quantity);
+    /// <summary>
+    /// A reconciled AI line: billed meter name fragments ↔ the metered quantity (in the bill's unit) and cost. <paramref name="Relevant"/> picks the
+    /// events priced for it; <paramref name="PairMeter"/> names the meter reported when an input pair is priced together (cached ⊂ input).
+    /// </summary>
+    private sealed record Line(string Name, string Service, Func<string, bool> Bills, decimal BillUnit, Func<IReadOnlyList<UsageEvent>, decimal> Quantity,
+        Func<UsageEvent, bool> Relevant, string? PairMeter = null);
 
-    private static readonly Line[] Lines =
+    /// <summary>Brief 31 item 22: the model lines come from config/models.json (learn, delta, embedding deployments), the bill meters from the price table.</summary>
+    private static readonly Lazy<IReadOnlyList<Line>> Configured = new(() =>
+    {
+        var models = LossRun.Learning.LearnOptions.FromConfiguration();
+        return LinesFor([models.LearnDeployment, models.DeltaDeployment], models.EmbeddingModel, PriceTable.Embedded);
+    });
+
+    /// <summary>The reconciliation lines for these chat models and embedding model: the fixed Content Understanding and Document Intelligence lines, then per model.</summary>
+    private static IReadOnlyList<Line> LinesFor(IEnumerable<string> chatModels, string? embeddingModel, PriceTable prices)
+    {
+        var lines = new List<Line>(FixedLines);
+        foreach (var model in chatModels.Where(m => m.Length > 0).Select(m => ModelName(prices, m)).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            var (input, cached, output) = (Price(prices, model, "inputTokens"), Price(prices, model, "cachedInputTokens"), Price(prices, model, "outputTokens"));
+            bool Model(UsageEvent e) => e.Service == "AzureOpenAI" && string.Equals(prices.ModelOf(e), model, StringComparison.OrdinalIgnoreCase);
+            lines.Add(new($"{model} input (uncached)", "Model tokens", Bills(input), BillUnit(input),
+                e => Sum(e, prices, "inputTokens", model) - Sum(e, prices, "cachedInputTokens", model), e => Model(e) && e.Meter is "inputTokens" or "cachedInputTokens", "inputTokens"));
+            lines.Add(new($"{model} cached input", "Model tokens", Bills(cached), BillUnit(cached),
+                e => Sum(e, prices, "cachedInputTokens", model), e => Model(e) && e.Meter is "inputTokens" or "cachedInputTokens", "cachedInputTokens"));
+            lines.Add(new($"{model} output", "Model tokens", Bills(output), BillUnit(output), e => Sum(e, prices, "outputTokens", model), e => Model(e) && e.Meter == "outputTokens"));
+        }
+
+        if (embeddingModel is { Length: > 0 } embedding)
+        {
+            var model = ModelName(prices, embedding);
+            var entry = Price(prices, model, "inputTokens");
+            lines.Add(new(model, "Embeddings", Bills(entry), BillUnit(entry), e => Sum(e, prices, "inputTokens", model),
+                e => e.Service == "AzureOpenAI" && string.Equals(prices.ModelOf(e), model, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        return lines;
+    }
+
+    /// <summary>A deployment's model (Terraform's deployment → model map), else the deployment name itself.</summary>
+    private static string ModelName(PriceTable prices, string deployment) => prices.Deployments.TryGetValue(deployment, out var model) ? model : deployment;
+
+    private static PriceEntry Price(PriceTable prices, string model, string meter) =>
+        prices.Prices.FirstOrDefault(p => p.Service == "AzureOpenAI" && p.Meter == meter && string.Equals(p.Model, model, StringComparison.OrdinalIgnoreCase))
+        ?? throw new InvalidDataException($"config/models.json names {model}, but config/azure-prices.json has no AzureOpenAI {meter} price for it");
+
+    private static Func<string, bool> Bills(PriceEntry entry) => entry.BillMeterPrefixes is { Count: > 0 } prefixes
+        ? m => prefixes.Any(p => m.StartsWith(p, StringComparison.OrdinalIgnoreCase))
+        : throw new InvalidDataException($"config/azure-prices.json: {entry.Model} {entry.Meter} has no billMeterPrefixes (the Cost Management meter names it is billed under)");
+
+    private static decimal BillUnit(PriceEntry entry) => entry.BillUnit
+        ?? throw new InvalidDataException($"config/azure-prices.json: {entry.Model} {entry.Meter} has no billUnit");
+
+    private static IReadOnlyList<Line> Lines => Configured.Value;
+
+    private static readonly Line[] FixedLines =
     [
         new("CU standard pages (async)", "Content Understanding", m => m == "Doc Content Extraction Standard Pages", 1000,
-            e => Sum(e, "ContentUnderstanding", "documentPagesStandard")),
+            e => Sum(e, "ContentUnderstanding", "documentPagesStandard"), e => e.Meter == "documentPagesStandard"),
         new("CU standard pages (inline)", "Content Understanding", m => m == "Doc Co Extr Sync Standard Pages", 1000,
-            e => Sum(e, "ContentUnderstanding", "documentPagesStandardInline")),
+            e => Sum(e, "ContentUnderstanding", "documentPagesStandardInline"), e => e.Meter == "documentPagesStandardInline"),
         new("CU contextualization tokens", "Content Understanding", m => m == "Std Contextualization Tokens", 1000,
-            e => Sum(e, "ContentUnderstanding", "contextualizationTokens")),
-        new("gpt-5.4-mini input (uncached)", "Model tokens", m => m.StartsWith("5.4 mini Inp", StringComparison.Ordinal), 1_000_000,
-            e => Sum(e, "AzureOpenAI", "inputTokens", "gpt-5.4-mini") - Sum(e, "AzureOpenAI", "cachedInputTokens", "gpt-5.4-mini")),
-        new("gpt-5.4-mini cached input", "Model tokens", m => m.StartsWith("5.4 mini cd Inp", StringComparison.Ordinal), 1_000_000,
-            e => Sum(e, "AzureOpenAI", "cachedInputTokens", "gpt-5.4-mini")),
-        new("gpt-5.4-mini output", "Model tokens", m => m.StartsWith("5.4 mini Opt", StringComparison.Ordinal), 1_000_000,
-            e => Sum(e, "AzureOpenAI", "outputTokens", "gpt-5.4-mini")),
-        new("gpt-5.2 input + output", "Model tokens", m => m.StartsWith("5.2 ", StringComparison.Ordinal) || m.StartsWith("gpt 5.2", StringComparison.OrdinalIgnoreCase), 1_000_000,
-            e => Sum(e, "AzureOpenAI", "inputTokens", "gpt-5.2") + Sum(e, "AzureOpenAI", "outputTokens", "gpt-5.2")),
-        new("text-embedding-3-large", "Embeddings", m => m.StartsWith("text embedding 3 large", StringComparison.Ordinal), 1000,
-            e => Sum(e, "AzureOpenAI", "inputTokens", "text-embedding-3-large")),
+            e => Sum(e, "ContentUnderstanding", "contextualizationTokens"), e => e.Meter == "contextualizationTokens"),
         new("Document Intelligence pages", "Document Intelligence", m => m.Contains("Pre-built", StringComparison.OrdinalIgnoreCase) || m.Contains("S0 Transactions", StringComparison.Ordinal), 1000,
-            e => Sum(e, "DocumentIntelligence", "prebuiltPages")),
+            e => Sum(e, "DocumentIntelligence", "prebuiltPages"), e => e.Service == "DocumentIntelligence"),
     ];
 
     /// <summary>One billed row (export CSV or Cost Query): UTC date, service, sub-category, meter, quantity in the meter's unit, cost.</summary>
@@ -135,24 +178,38 @@ public static class Reconcile
     private static decimal Cost(Line line, IReadOnlyList<UsageEvent> events, PriceTable prices)
     {
         // Price each metered event through the same table as DocumentCost (cached input at the cached price).
-        var relevant = events.Where(e => line.Name switch
-        {
-            var n when n.StartsWith("CU standard pages (async)", StringComparison.Ordinal) => e.Meter == "documentPagesStandard",
-            var n when n.StartsWith("CU standard pages (inline)", StringComparison.Ordinal) => e.Meter == "documentPagesStandardInline",
-            var n when n.StartsWith("CU contextualization", StringComparison.Ordinal) => e.Meter == "contextualizationTokens",
-            var n when n.Contains("uncached", StringComparison.Ordinal) => e.ModelOrAnalyzer == "gpt-5.4-mini" && e.Meter is "inputTokens" or "cachedInputTokens",
-            var n when n.Contains("cached input", StringComparison.Ordinal) => false, // priced with the uncached line (one cost per call pair)
-            var n when n.Contains("output", StringComparison.Ordinal) => e.ModelOrAnalyzer == "gpt-5.4-mini" && e.Meter == "outputTokens",
-            var n when n.StartsWith("gpt-5.2", StringComparison.Ordinal) => e.ModelOrAnalyzer == "gpt-5.2",
-            var n when n.StartsWith("text-embedding", StringComparison.Ordinal) => e.ModelOrAnalyzer == "text-embedding-3-large",
-            _ => e.Service == "DocumentIntelligence",
-        }).ToList();
+        var relevant = events.Where(line.Relevant).ToList();
         // Compute prices one document's events: relabel so the whole day is one "document".
-        return relevant.Count == 0 ? 0 : CostCalculator.Compute("reconcile", "reconcile", "reconcile", relevant.Select(e => e with { DocumentId = "reconcile" }), prices).CostUsd;
+        if (relevant.Count == 0)
+        {
+            return 0;
+        }
+
+        var cost = CostCalculator.Compute("reconcile", "reconcile", "reconcile", relevant.Select(e => e with { DocumentId = "reconcile" }), prices);
+        // Brief 24 step 7: the input pair is priced together (cached tokens are a subset of input) but reported on its own rows:
+        // uncached input at the input price, cached input at the cached price, as the bill splits them.
+        return line.PairMeter is { } pair
+            ? cost.Breakdown.Where(l => l.Meter.StartsWith(pair, StringComparison.Ordinal)).Sum(l => l.CostUsd)
+            : cost.CostUsd;
     }
 
-    private static decimal Sum(IReadOnlyList<UsageEvent> events, string service, string meter, string? model = null) =>
-        events.Where(e => e.Service == service && e.Meter == meter && (model is null || e.ModelOrAnalyzer == model)).Sum(e => e.Quantity);
+    /// <summary>The configured lines' names, in report order (tests).</summary>
+    internal static IReadOnlyList<string> LineNames(IEnumerable<string> chatModels, string? embeddingModel, PriceTable prices) =>
+        [.. LinesFor(chatModels, embeddingModel, prices).Select(l => l.Name)];
+
+    /// <summary>The configured line a billed meter name is claimed by, if any (tests).</summary>
+    internal static string? LineBilling(string billMeter, IEnumerable<string> chatModels, string? embeddingModel, PriceTable prices) =>
+        LinesFor(chatModels, embeddingModel, prices).FirstOrDefault(l => l.Bills(billMeter))?.Name;
+
+    /// <summary>The metered cost of one reconciliation line (tests and the report use the same pricing).</summary>
+    public static decimal LineCost(string lineName, IReadOnlyList<UsageEvent> events) =>
+        Cost(Lines.Single(l => l.Name == lineName), events, PriceTable.Embedded);
+
+    private static decimal Sum(IReadOnlyList<UsageEvent> events, string service, string meter) =>
+        events.Where(e => e.Service == service && e.Meter == meter).Sum(e => e.Quantity);
+
+    private static decimal Sum(IReadOnlyList<UsageEvent> events, PriceTable prices, string meter, string model) =>
+        events.Where(e => e.Service == "AzureOpenAI" && e.Meter == meter && string.Equals(prices.ModelOf(e), model, StringComparison.OrdinalIgnoreCase)).Sum(e => e.Quantity);
 
     private static DateOnly Day(UsageEvent e) => DateOnly.FromDateTime(e.TimestampUtc.UtcDateTime);
 

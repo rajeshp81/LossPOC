@@ -20,6 +20,10 @@ export interface LineageFacts {
   extractor?: string | null;
   /** For derived values: the inputs, as readable labels. */
   derivedFrom?: string[];
+  /** ADR 0018: position of the value in a stacked cell (1-based for display); null for the whole cell. */
+  part?: number | null;
+  /** Brief 31 Answers 1: what replay changed in the printed text, as a sentence ("OCR read the capital I as l"). */
+  repair?: string | null;
   rules: { ruleId: string; status: Status; message: string }[];
   overrides?: { at: string; user: string; oldValue?: string | null; newValue?: string | null; rationale?: string | null }[];
 }
@@ -71,6 +75,7 @@ export function LineagePanel(props: {
           <p className="lr-lineage__strip-value">
             <span className="lr-meta">{f.field}</span> <strong className="lr-num">{f.value}</strong>
             {f.sourceText ? <span className="lr-meta"> · printed “{f.sourceText}”</span> : null}
+            {f.repair ? <span className="lr-meta"> · repaired: {f.repair}</span> : null}
             {f.confidence !== null && f.confidence !== undefined ? <span className="lr-meta"> · confidence {f.confidence.toFixed(2)}</span> : null}
           </p>
         ) : null}
@@ -101,6 +106,18 @@ export function LineagePanel(props: {
       <dl className="lr-lineage__facts">
         <dt>Printed text</dt>
         <dd>{f.sourceText ? <q>{f.sourceText}</q> : <span className="lr-muted">not printed</span>}</dd>
+        {f.repair ? (
+          <>
+            <dt>Repaired</dt>
+            <dd>{f.repair}; the value above is the repaired text</dd>
+          </>
+        ) : null}
+        {f.part !== null && f.part !== undefined ? (
+          <>
+            <dt>Stacked cell</dt>
+            <dd>line {f.part} of the printed cell</dd>
+          </>
+        ) : null}
         <dt>Confidence</dt>
         <dd><ConfidenceMeter value={f.confidence} /></dd>
         <dt>Source</dt>

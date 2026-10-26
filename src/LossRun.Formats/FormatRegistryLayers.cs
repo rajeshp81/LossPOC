@@ -56,8 +56,8 @@ public sealed class LayeredFormatRegistry(IFormatRegistry readOnlyBase, IFormatR
 
     public Task<LearnedGlossary> GetLearnedGlossaryAsync(CancellationToken cancellationToken = default) => top.GetLearnedGlossaryAsync(cancellationToken);
 
-    public Task AppendLearnedMappingsAsync(IReadOnlyList<LearnedMapping> mappings, CancellationToken cancellationToken = default) =>
-        top.AppendLearnedMappingsAsync(mappings, cancellationToken);
+    public Task<IReadOnlyList<AliasChange>> UpdateLearnedGlossaryAsync(Func<LearnedGlossary, IReadOnlyList<AliasChange>> update, CancellationToken cancellationToken = default) =>
+        top.UpdateLearnedGlossaryAsync(update, cancellationToken);
 }
 
 /// <summary>
@@ -119,15 +119,19 @@ public sealed class DirectoryFormatRegistry(string directory) : IFormatRegistry
         }, cancellationToken);
 
     public async Task<LearnedGlossary> GetLearnedGlossaryAsync(CancellationToken cancellationToken = default) =>
-        await ReadAsync<LearnedGlossary>("glossary-learned.json", cancellationToken).ConfigureAwait(false) ?? new LearnedGlossary();
+        (await ReadAsync<LearnedGlossary>("glossary-learned.json", cancellationToken).ConfigureAwait(false) ?? new LearnedGlossary()).Upgrade();
 
-    public Task AppendLearnedMappingsAsync(IReadOnlyList<LearnedMapping> mappings, CancellationToken cancellationToken = default) =>
-        LockedAsync(async () =>
+    public async Task<IReadOnlyList<AliasChange>> UpdateLearnedGlossaryAsync(Func<LearnedGlossary, IReadOnlyList<AliasChange>> update, CancellationToken cancellationToken = default)
+    {
+        IReadOnlyList<AliasChange> changes = [];
+        await LockedAsync(async () =>
         {
             var glossary = await GetLearnedGlossaryAsync(cancellationToken).ConfigureAwait(false);
-            LearnedGlossaryMerge.Append(glossary, mappings);
+            changes = update(glossary);
             await WriteAsync("glossary-learned.json", glossary, cancellationToken).ConfigureAwait(false);
-        }, cancellationToken);
+        }, cancellationToken).ConfigureAwait(false);
+        return changes;
+    }
 
     private async Task LockedAsync(Func<Task> action, CancellationToken cancellationToken)
     {

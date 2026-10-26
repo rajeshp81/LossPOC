@@ -32,12 +32,20 @@ return args switch
 {
     ["ingest", var path, ..] => await IngestAsync(path),
     ["eval", .. var rest] => await LossRun.Evaluation.EvalCli.RunAsync(rest),
+    ["tune", ..] when Option("--corpus") is { } tuneCorpus && Option("--truth") is { } tuneTruth && Option("--out") is { } tuneOut =>
+        await LossRun.Evaluation.Tune.RunAsync(tuneCorpus, tuneTruth, tuneOut, Option("--mode") ?? "local",
+            Option("--budget") is { } b ? decimal.Parse(b, System.Globalization.CultureInfo.InvariantCulture) : null, Option("--seal"), Option("--tuning-items"), Option("--cu-cache"),
+            Option("--config")),
     ["chat", .. var rest] => await LossRun.Evaluation.ChatCli.RunAsync(rest),
     ["admin", .. var rest] => await LossRun.Tool.Admin.RunAsync(rest),
     ["demo", "pack", .. var rest] => await LossRun.Tool.DemoPack.RunAsync(rest),
     ["formats", "keys", var path] => Keys(path),
     ["formats", "centroid", var formatId, var outDir, .. var graphs] when graphs.Length > 0 => await CentroidAsync(formatId, outDir, graphs),
     ["formats", "reset", ..] when args.Contains("--learned") && Option("--reason") is { Length: > 0 } reason => await ResetAsync(reason, args.Contains("--dry-run")),
+    ["formats", "unretire", var formatId, var version, ..] when int.TryParse(version, out var v) && Option("--reason") is { Length: > 0 } why =>
+        await PostFormatAsync($"formats/{Uri.EscapeDataString(formatId)}/versions/{v}/unretire", new { reason = why }),
+    ["glossary", "export", ..] when args.Contains("--promote") => await ExportAliasesAsync(Option("--out") ?? "glossary.promote.json"),
+    ["glossary", "export", ..] when Option("--out") is { } exportPath => await ExportAliasesAsync(exportPath),
     ["report", ..] when (Option("--quote") is not null || Option("--payload") is not null) && Option("--out") is { } memoPath => await ReportAsync(memoPath),
     _ => Usage(),
 };
@@ -49,8 +57,12 @@ int Usage()
     Console.Error.WriteLine("       lossrun formats keys <file.xlsx|file.csv|graph.json|cu-result.json>");
     Console.Error.WriteLine("       lossrun formats centroid <formatId> <out-dir> <graph-or-cu.json>...");
     Console.Error.WriteLine("       lossrun formats reset --learned --reason <text> [--dry-run] [--base <api>]   (Admin; retires every learned version; audited)");
+    Console.Error.WriteLine("       lossrun formats unretire <formatId> <version> --reason <text> [--base <api>]   (Engineer, Admin; puts a retired version back in matching; audited)");
     Console.Error.WriteLine("       lossrun report (--quote <id> [--base <api>] | --payload <quote-payload.json>) --out memo.docx [--pdf]   (pricing memo + memo.json; --pdf via LibreOffice headless)");
+    Console.Error.WriteLine("       lossrun glossary export (--registry <dir> | --run <eval-run dir> | --base <api>) --out glossary.learned.json   (ADR 0019 learned aliases, for review)");
+    Console.Error.WriteLine("       lossrun glossary export (--registry | --run | --base) --promote [--min-weeks 4] [--min-documents 10] [--out glossary.promote.json]   (proposal + PR text; never edits glossary.json)");
     Console.Error.WriteLine("       lossrun chat init-index | reindex (--uploads <ids> | --from-api) | ask --scope … --question …");
+    Console.Error.WriteLine("       lossrun tune --corpus <tuning set> --truth <truth.csv> --out <tune/batch-NN> [--mode local|api|stub] [--budget usd] [--seal seal-manifest.json] [--tuning-items <dir>] [--cu-cache <dir>]   (brief 27: one tuning batch → batch-report.md)");
     return 2;
 }
 
@@ -330,6 +342,85 @@ async Task<int> ResetAsync(string reason, bool dryRun)
     return response.IsSuccessStatusCode ? 0 : 1;
 }
 
+// Brief 30 item 17: an engineer's explicit, audited un-retire (POST /formats/{id}/versions/{v}/unretire), same credentials as reset.
+async Task<int> PostFormatAsync(string path, object body)
+{
+    var baseUrl = (Option("--base") ?? Settings.Required("LOSSRUN_API_BASE", "the API base, https://<function app host>/api/v1: terraform output function_app_hostname")).TrimEnd('/');
+    using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(1) };
+    if (Environment.GetEnvironmentVariable("LOSSRUN_API_TOKEN") is { Length: > 0 } token)
+    {
+        http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+    }
+    else
+    {
+        var user = Environment.GetEnvironmentVariable("LOSSRUN_API_USER") ?? throw new InvalidOperationException("Set LOSSRUN_API_USER/LOSSRUN_API_PASSWORD or LOSSRUN_API_TOKEN.");
+        var basic = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes($"{user}:{Environment.GetEnvironmentVariable("LOSSRUN_API_PASSWORD")}"));
+        http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", basic);
+    }
+
+    var response = await http.PostAsync($"{baseUrl}/{path}",
+        new StringContent(System.Text.Json.JsonSerializer.Serialize(body), System.Text.Encoding.UTF8, "application/json"));
+    Console.WriteLine($"{(int)response.StatusCode} {await response.Content.ReadAsStringAsync()}");
+    return response.IsSuccessStatusCode ? 0 : 1;
+}
+
+async Task<int> ExportAliasesAsync(string outPath)
+{
+    LearnedGlossary glossary;
+    string source;
+    var policy = AliasPolicy.Default; // brief 29 Answers 4: hand formats never count, read from the same source as the aliases
+    if (Option("--registry") is { } dir)
+    {
+        var registry = new DirectoryFormatRegistry(dir);
+        (glossary, source) = (await registry.GetLearnedGlossaryAsync(), $"registry {Path.GetFileName(Path.GetFullPath(dir))}");
+        policy = await policy.WithRegistryAsync(registry);
+    }
+    else if (Option("--run") is { } run)
+    {
+        var runJson = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(run, "run.json"))).RootElement;
+        var aliases = runJson.TryGetProperty("learnedAliasesAtEnd", out var at) && at.ValueKind == JsonValueKind.Object
+            ? at.Deserialize<LearnedGlossary>(CanonicalJson.Options)! : new LearnedGlossary();
+        if (runJson.TryGetProperty("registryAtEnd", out var reg) && reg.ValueKind == JsonValueKind.Array)
+        {
+            policy = policy.WithHandFormats(reg.EnumerateArray().Where(f => f.GetProperty("createdBy").GetString() == "hand").Select(f => f.GetProperty("formatId").GetString()!));
+        }
+        (glossary, source) = (aliases.Upgrade(), $"eval run {Path.GetFileName(Path.GetFullPath(run))}");
+    }
+    else
+    {
+        var baseUrl = (Option("--base") ?? Settings.Required("LOSSRUN_API_BASE", "the API base, https://<function app host>/api/v1: terraform output function_app_hostname")).TrimEnd('/');
+        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
+        if (Environment.GetEnvironmentVariable("LOSSRUN_API_TOKEN") is { Length: > 0 } token)
+        {
+            http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+        }
+
+        var mappings = JsonSerializer.Deserialize<List<LearnedMapping>>(await http.GetStringAsync($"{baseUrl}/glossary/aliases"), CanonicalJson.Options)!;
+        var formats = JsonDocument.Parse(await http.GetStringAsync($"{baseUrl}/formats")).RootElement;
+        policy = policy.WithHandFormats(formats.EnumerateArray().Where(f => f.GetProperty("createdBy").GetString() == "hand").Select(f => f.GetProperty("formatId").GetString()!));
+        (glossary, source) = (new LearnedGlossary { Mappings = mappings }, "api");
+    }
+
+    if (args.Contains("--promote"))
+    {
+        // Brief 29 §2: a proposal and a PR description; glossary.json itself is never written.
+        var seedPath = FindUpFile("docs/evaluation/glossary.json") ?? throw new FileNotFoundException("docs/evaluation/glossary.json (run inside the repository)");
+        var (weeks, minDocs) = (Option("--min-weeks") is { } w ? int.Parse(w, System.Globalization.CultureInfo.InvariantCulture) : 4,
+            Option("--min-documents") is { } d ? int.Parse(d, System.Globalization.CultureInfo.InvariantCulture) : 10);
+        var (promote, skipped) = GlossaryPromotion.Select(glossary, await File.ReadAllTextAsync(seedPath), DateTimeOffset.UtcNow, weeks, minDocs, policy);
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        await File.WriteAllTextAsync(outPath, GlossaryPromotion.Json(promote, skipped, source, DateTimeOffset.UtcNow, weeks, minDocs));
+        var prPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(outPath))!, Path.GetFileNameWithoutExtension(outPath) + ".pr.md");
+        await File.WriteAllTextAsync(prPath, GlossaryPromotion.PullRequest(promote, source, weeks, minDocs));
+        Console.WriteLine($"{promote.Count} alias(es) proposed for glossary.json, {skipped.Count} active one(s) skipped → {outPath}, {prPath} (glossary.json not changed)");
+        return 0;
+    }
+
+    await File.WriteAllTextAsync(outPath, LearnedGlossaryExport.Json(glossary, source, DateTimeOffset.UtcNow));
+    Console.WriteLine($"{glossary.Mappings.Count} learned alias(es) → {outPath} ({string.Join(", ", glossary.Mappings.GroupBy(m => m.Status).Select(g => $"{g.Count()} {g.Key}"))})");
+    return 0;
+}
+
 int Keys(string path)
 {
     var graph = LoadGraph(path);
@@ -394,6 +485,19 @@ static string? FindUp(string relative)
         if (Directory.Exists(candidate))
         {
             return candidate;
+        }
+    }
+
+    return null;
+}
+
+static string? FindUpFile(string relative)
+{
+    for (var dir = new DirectoryInfo(Directory.GetCurrentDirectory()); dir is not null; dir = dir.Parent)
+    {
+        if (File.Exists(Path.Combine(dir.FullName, relative)))
+        {
+            return Path.Combine(dir.FullName, relative);
         }
     }
 

@@ -34,4 +34,8 @@ Building it surfaced choices the brief and the research do not settle.
 **Amendments.**
 - **Guarantee:** preventive on `ExtractedValue`/`Override`/`AuditEvent` (append-only ledger), detective on `Claim` (temporal + `audit-proof`). Updatable ledger for `Claim` is the listed production option.
 - **Digest container:** unlocked 7-day retention in the POC; a production environment sets `ledger_digest_immutability_locked = true` and `ledger_digest_immutability_days = 2557` (7 years) — see `infra/README.md`. A locked policy can only be extended.
+- **The Blob store is demo topology only (brief 32 item 6).**
+  - `BlobRecordStore.ApplyDecisionAsync` is a sequence of blob writes, not a transaction. A crash between two of them leaves a partial decision.
+  - Since brief 32, the `review.decided` outbox row is written last and is the applied marker. Every write before it is idempotent (override lines by id, audit lines by text, a saved result recognised by revision and content), so the retried activity completes the decision once.
+  - It is still not atomic, and a concurrent reader can see the partial state. SQL (`dbo.ApplyDecision`, one transaction) is the system of record for that reason, and the Blob store is never used where decisions are taken for real.
 - **No Blob JSONL audit copy:** in SQL mode the ledger plus digest is the single audit record; Blob keeps originals, graphs, raw CU JSON and page renders. (`BlobRecordStore` still writes the JSONL only when Blob itself is the system of record, i.e. local runs and tests.)

@@ -56,8 +56,10 @@ function writeClaim(w: CanonicalWriter, c: AnalyticsClaim): void {
     .name("expensePaidCents").scaled(c.expensePaidCents, 0)
     .name("expenseReserveCents").scaled(c.expenseReserveCents, 0)
     .name("recoveryCents").scaled(c.recoveryCents, 0)
-    .name("lastDayWorked").string(c.lastDayWorked)
-    .endObject();
+    .name("lastDayWorked").string(c.lastDayWorked);
+  // Written only when printed, so snapshots of runs without the flag are unchanged (as in AnalyticsJson.WriteClaim).
+  if (c.reportOnly !== undefined && c.reportOnly !== null) w.name("reportOnly").bool(c.reportOnly);
+  w.endObject();
 }
 
 function writeYearMap(w: CanonicalWriter, map: Record<string, number> | null): void {
@@ -122,7 +124,7 @@ export function readInput(json: string | unknown): AnalyticsInput {
       medicalPaidCents: num(e.medicalPaidCents) ?? 0, medicalReserveCents: num(e.medicalReserveCents) ?? 0,
       expensePaidCents: num(e.expensePaidCents) ?? 0, expenseReserveCents: num(e.expenseReserveCents) ?? 0,
       recoveryCents: num(e.recoveryCents),
-      lastDayWorked: str(e.lastDayWorked),
+      lastDayWorked: str(e.lastDayWorked), reportOnly: bool(e.reportOnly),
     })),
     overrides: (root.overrides ?? []).map((o: Record<string, unknown>) => ({ id: o.id as string, claimId: o.claimId as string, field: o.field as string })),
   };

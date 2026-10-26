@@ -17,6 +17,11 @@ public class StructuralRepairTests(ITestOutputHelper output)
 
     private static CarrierFormat C1Spec(int version) => FormatJson.Parse(File.ReadAllText(Graphs.File("formats", "synthetic-mutual-pdf", $"{version}.json")));
 
+    /// <summary>The recorded run whose CU result merged two headers into one cell, and the spec it replays with (brief 32 item 2 reuses them).</summary>
+    internal static DocumentGraph MergedHeaderGraph() => RunGraph("c1-merged-header.graph.json");
+
+    internal static CarrierFormat MergedHeaderSpec() => C1Spec(3);
+
     private static int Hard(ReplayResult r) => r.RuleOutcomes.Count(o => o.Status == RuleStatus.Fail && o.Severity == RuleSeverity.Hard);
 
     [Fact]

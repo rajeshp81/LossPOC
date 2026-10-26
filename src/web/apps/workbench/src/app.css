@@ -81,6 +81,10 @@
 .reasons { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s1); }
 .reasons li { display: flex; gap: var(--s2); align-items: center; }
 .outcome { padding: var(--s2) var(--s3); background: var(--verified-tint); color: var(--ink); border-left: 3px solid var(--verified); max-width: none; }
+/* Brief 24 step 4: a blocked save, the Reset undo, and the draft chip on a cell with typed, unsaved text. */
+.outcome--error { background: var(--fail-tint); border-left-color: var(--fail); }
+.undo-toast { display: flex; align-items: center; gap: var(--s3); padding: var(--s2) var(--s3); background: var(--surface-raised); border: 1px solid var(--line-strong); border-radius: var(--r-panel); box-shadow: var(--shadow-float); width: fit-content; }
+.draft-chip { margin-left: var(--s1); height: 18px; padding: 0 var(--s1); }
 .decision { display: grid; gap: var(--s3); padding: var(--s4); margin-top: var(--s3); }
 .decision__preview { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s2); }
 .decision__preview li { display: flex; gap: var(--s2); align-items: center; font-size: var(--fs-dense); }
@@ -107,6 +111,9 @@
 .exposures__row { display: grid; grid-template-columns: 1fr 1fr auto; gap: var(--s2); align-items: end; }
 .lossrun-detail { display: grid; gap: var(--s2); }
 .lossrun-detail__result { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); align-items: center; }
+.kept-rows { margin-top: var(--s2); }
+.kept-rows summary { cursor: pointer; color: var(--ink-2); }
+.kept-rows .lr-table { margin-top: var(--s1); }
 .outcome-rail { padding: var(--s4); display: grid; gap: var(--s2); position: sticky; top: calc(var(--topbar-h) + var(--s4)); }
 
 /* ---------------------------------------------------------------- analytics */
@@ -192,3 +199,37 @@
   .drop-overlay { inset: 0; }
 }
 .totals__value { background: none; border: 0; padding: 2px var(--s1); font: inherit; color: inherit; cursor: pointer; border-radius: var(--r-cell); text-decoration: underline dotted; text-underline-offset: 3px; }
+
+/* ADR 0019: learned glossary aliases (confirm-format review, Formats screen). */
+.aliases { display: grid; gap: var(--s2); }
+.aliases h3 { margin: 0; }
+.aliases__list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s2); }
+.aliases__fieldset { border: 1px solid var(--line); border-radius: var(--r-input); padding: var(--s2) var(--s3); margin: 0; }
+.aliases__fieldset legend { padding: 0 var(--s1); font-size: var(--fs-dense); }
+.aliases__choices { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: center; }
+.aliases__edit { min-width: 260px; }
+.aliases-registry { display: grid; gap: var(--s3); margin-top: var(--s6); }
+.aliases-registry__filter { max-width: 360px; }
+
+/* Brief 26: Needs investigation */
+.escalations__filters { display: flex; flex-wrap: wrap; gap: var(--s3); margin-bottom: var(--s3); }
+.escalations__filters .lr-field { min-width: 220px; }
+.escalation { display: grid; gap: var(--s3); margin-top: var(--s4); padding: var(--s4); }
+.escalation__facts { display: grid; grid-template-columns: max-content 1fr; gap: var(--s1) var(--s3); margin: 0; }
+.escalation__facts dt { font-weight: 600; }
+.escalation__facts dd { margin: 0; }
+.escalation__counts { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s4); margin: 0; }
+.escalation__counts div { display: flex; gap: var(--s1); }
+.escalation__counts dd { margin: 0; }
+.escalation__reasons, .escalation__docs { margin: 0; padding-left: var(--s4); }
+.escalation__forms { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--s4); }
+
+/* Brief 24 step 2: quote readiness banner (Analytics header). */
+.readiness { border: 1px solid var(--line-strong); border-radius: var(--r-panel); padding: var(--s2) var(--s3); margin-bottom: var(--s3); color: var(--ink); }
+.readiness p { margin: 0; display: flex; gap: var(--s1); align-items: baseline; flex-wrap: wrap; }
+.readiness svg { align-self: center; flex: none; }
+.readiness--ready { background: var(--verified-tint); border-color: var(--verified); }
+.readiness--ready svg { color: var(--verified); }
+.readiness--blocked { background: var(--review-tint); border-color: var(--review); }
+.readiness--blocked svg { color: var(--review); }
+.readiness__list { margin: var(--s1) 0 0; padding-left: var(--s6); display: grid; gap: 2px; }

@@ -50,17 +50,17 @@
             "natureOfInjury": {
               "code": "52",
               "text": "Strain",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-Nature"
             },
             "causeOfInjury": {
               "code": "56",
               "text": "Lifting",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-Cause"
             },
             "partOfBody": {
               "code": "42",
               "text": "Lower back",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-PartOfBody"
             },
             "indemnity": {
               "paid": 18450.0,
@@ -128,17 +128,17 @@
             "natureOfInjury": {
               "code": "40",
               "text": "Laceration",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-Nature"
             },
             "causeOfInjury": {
               "code": "16",
               "text": "Hand tool",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-Cause"
             },
             "partOfBody": {
               "code": "36",
               "text": "Finger(s)",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-PartOfBody"
             },
             "indemnity": {
               "paid": 0,
@@ -224,17 +224,17 @@
             "natureOfInjury": {
               "code": "80",
               "text": "Cumulative injury",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-Nature"
             },
             "causeOfInjury": {
               "code": "97",
               "text": "Repetitive motion",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-Cause"
             },
             "partOfBody": {
               "code": "31",
               "text": "Shoulder(s)",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-PartOfBody"
             },
             "indemnity": {
               "paid": 9800.0,
@@ -302,17 +302,17 @@
             "natureOfInjury": {
               "code": "10",
               "text": "Contusion",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-Nature"
             },
             "causeOfInjury": {
               "code": "30",
               "text": "Fall on same level",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-Cause"
             },
             "partOfBody": {
               "code": "53",
               "text": "Knee",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-PartOfBody"
             },
             "indemnity": {
               "paid": 4120.0,
@@ -398,17 +398,17 @@
             "natureOfInjury": {
               "code": "28",
               "text": "Fracture",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-Nature"
             },
             "causeOfInjury": {
               "code": "25",
               "text": "Fall from ladder",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-Cause"
             },
             "partOfBody": {
               "code": "54",
               "text": "Ankle",
-              "codeSystem": "WCIO"
+              "codeSystem": "WCIO-PartOfBody"
             },
             "indemnity": {
               "paid": 27300.0,

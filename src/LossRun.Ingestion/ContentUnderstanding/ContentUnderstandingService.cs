@@ -46,9 +46,28 @@ public sealed class ContentUnderstandingService(ContentUnderstandingClient clien
     private readonly HashSet<string> _ensured = [];
     private readonly HttpClient _http = http ?? new HttpClient { Timeout = TimeSpan.FromSeconds(100) };
 
-    public ContentUnderstandingService(Uri endpoint, TokenCredential credential, InlineAnalyzeOptions? inline = null)
-        : this(new ContentUnderstandingClient(endpoint, credential), inline)
+    /// <param name="maxAttempts">
+    /// Brief 33: attempts per HTTP request, set on the client's pipeline (Azure.Core: 429, 408 and 5xx, Retry-After honoured, exponential to a 60 s
+    /// cap; the captured defaults are 3 retries from 0.8 s). The pipeline retries each request, so a failed poll polls the same operation again and
+    /// never re-submits the analyze. A 429 is not billed; a completed analyze is.
+    /// </param>
+    public ContentUnderstandingService(Uri endpoint, TokenCredential credential, InlineAnalyzeOptions? inline = null, int maxAttempts = IngestionOptions.DefaultCuMaxAttempts)
+        : this(new ContentUnderstandingClient(endpoint, credential, ClientOptions(maxAttempts)), inline)
     {
+    }
+
+    public static ContentUnderstandingClientOptions ClientOptions(int maxAttempts, Azure.Core.Pipeline.HttpPipelineTransport? transport = null)
+    {
+        var options = new ContentUnderstandingClientOptions();
+        options.Retry.MaxRetries = Math.Max(0, maxAttempts - 1);
+        options.Retry.MaxDelay = TimeSpan.FromSeconds(60);
+        options.Retry.Mode = RetryMode.Exponential;
+        if (transport is not null)
+        {
+            options.Transport = transport;
+        }
+
+        return options;
     }
 
     public async Task<CuCallResult> AnalyzeAsync(string analyzerId, BinaryData content, string contentType, CancellationToken cancellationToken)
@@ -71,7 +90,7 @@ public sealed class ContentUnderstandingService(ContentUnderstandingClient clien
         return new CuCallResult(analyzerId, id, body, stopwatch.Elapsed);
     }
 
-    private async Task<CuCallResult?> TryInlineAsync(string analyzerId, BinaryData content, string contentType, CancellationToken cancellationToken)
+    internal async Task<CuCallResult?> TryInlineAsync(string analyzerId, BinaryData content, string contentType, CancellationToken cancellationToken)
     {
         var token = await inline!.Credential.GetTokenAsync(new TokenRequestContext(Scopes), cancellationToken).ConfigureAwait(false);
         using var request = new HttpRequestMessage(HttpMethod.Post,
@@ -87,7 +106,7 @@ public sealed class ContentUnderstandingService(ContentUnderstandingClient clien
             using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
             var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             stopwatch.Stop();
-            if (!response.IsSuccessStatusCode || !JsonDocument.Parse(body).RootElement.TryGetProperty("status", out var status) || status.GetString() != "Succeeded")
+            if (!response.IsSuccessStatusCode || !Succeeded(body))
             {
                 return null; // fall back to the GA asynchronous call
             }
@@ -98,6 +117,20 @@ public sealed class ContentUnderstandingService(ContentUnderstandingClient clien
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
             return null;
+        }
+    }
+
+    /// <summary>Brief 30 item 39: a body that is not JSON (a gateway's HTML error page with a 200) is a failed inline call, not an exception.</summary>
+    private static bool Succeeded(string body)
+    {
+        try
+        {
+            return JsonDocument.Parse(body).RootElement is { ValueKind: JsonValueKind.Object } root && root.TryGetProperty("status", out var status)
+                && status.ValueKind == JsonValueKind.String && status.GetString() == "Succeeded";
+        }
+        catch (JsonException)
+        {
+            return false;
         }
     }
 

@@ -24,4 +24,10 @@
     <include file="changelog/0015-integration.sql" relativeToChangelogFile="true"/>
     <include file="changelog/0016-apply-decision-proc.sql" relativeToChangelogFile="true"/>
     <include file="changelog/0017-quote-label.sql" relativeToChangelogFile="true"/>
+    <include file="changelog/0018-glossary-alias.sql" relativeToChangelogFile="true"/>
+    <include file="changelog/0019-upload-item-kept-rows.sql" relativeToChangelogFile="true"/>
+    <include file="changelog/0020-quote-revision.sql" relativeToChangelogFile="true"/>
+    <include file="changelog/0021-escalation.sql" relativeToChangelogFile="true"/>
+    <include file="changelog/0022-quote-owner.sql" relativeToChangelogFile="true"/>
+    <include file="changelog/0023-upload-item-unnormalized.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

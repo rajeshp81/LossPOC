@@ -102,6 +102,49 @@ public class OutboxTests
     }
 
     [Fact]
+    public async Task An_older_quote_revision_delivered_after_a_newer_one_is_superseded_and_a_duplicate_is_replayed()
+    {
+        // Brief 24 step 3 (ADR 0024): revision 6's fast path failed, so the sweep publishes it after 7 (session order = publish
+        // order). The receiver keeps 7; 6 is recorded as superseded (completed, not dead-lettered); a re-publish of 7 is a replay.
+        var rig = new Rig(duplicateDetection: false);
+        var six = await rig.CommandAsync(OutboxKinds.QuotePayload, new { quoteId = Quote, quoteRevision = 6, status = "completed" });
+        var seven = await rig.CommandAsync(OutboxKinds.QuotePayload, new { quoteId = Quote, quoteRevision = 7, status = "completed" });
+        await rig.Relay.RelayAsync([seven]);
+        await rig.Relay.SweepAsync(TimeSpan.Zero); // publishes 6, now behind 7 in the quote's session
+        rig.Bus.FailAfterSend = 0;
+        await rig.Bus.PublishAsync((await rig.Records.GetOutboxAsync(seven))!); // a re-publish of 7 (no duplicate detection)
+        await rig.DrainAsync();
+
+        Assert.Equal([seven, six, seven], rig.Dispatched.Select(d => d.Id));
+        Assert.Equal([DispatchResult.Delivered, DispatchResult.Superseded, DispatchResult.Replayed], rig.Dispatched.Select(d => d.Result));
+        Assert.Equal(7, rig.QuoteRecord()!["lossRunAnalysis"]!["attributes"]!["quoteRevision"]!.GetValue<int>());
+        Assert.Equal("superseded", (await rig.Records.GetOutboxAsync(six))!.DeliveryStatus);
+        Assert.Empty(rig.Bus.DeadLetters);
+    }
+
+    [Fact]
+    public async Task The_receiver_refuses_a_lower_revision_and_accepts_the_same_or_a_higher_one()
+    {
+        var service = new QuoteSystemService(new InMemoryQuoteSystemStorage(), TimeProvider.System);
+        async Task<int> Put(string key, int revision) =>
+            (await service.WriteAsync(Quote, "payload", key, key, new JsonObject { ["quoteRevision"] = revision })).Status;
+
+        Assert.Equal(200, await Put("k-3", 3));
+        Assert.Equal(409, await Put("k-2", 2));
+        Assert.Equal(200, await Put("k-3b", 3));
+        Assert.Equal(200, await Put("k-4", 4));
+        Assert.Equal(4, (await service.GetQuoteAsync(Quote))!["data"]!["attributes"]!["lossRunAnalysis"]!["attributes"]!["quoteRevision"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public void A_command_carries_its_quote_revision_as_a_message_property()
+    {
+        var message = OutboxMessage.Command(OutboxKinds.QuotePayload, Quote, new { quoteId = Quote, quoteRevision = 7 }, "system", DateTimeOffset.UtcNow);
+
+        Assert.Equal(7, ServiceBusOutboxPublisher.ToMessage(message).ApplicationProperties[CommandHeaders.QuoteRevision]);
+    }
+
+    [Fact]
     public async Task A_cloud_event_delivered_twice_is_recorded_once()
     {
         var service = new QuoteSystemService(new InMemoryQuoteSystemStorage(), TimeProvider.System);
@@ -154,10 +197,10 @@ public class OutboxTests
             return message.Id;
         }
 
-        /// <summary>The session receiver: messages of a session in send order; 4xx dead-lettered.</summary>
+        /// <summary>The session receiver: each session's messages in send order, one session after another; 4xx dead-lettered.</summary>
         public async Task DrainAsync()
         {
-            while (Bus.Queue.TryDequeue(out var m))
+            while (Bus.Sessions.Values.FirstOrDefault(q => q.Count > 0) is { } session && session.TryDequeue(out var m))
             {
                 var (result, _) = await Dispatcher.DispatchAsync(m.Id, m.Kind, m.QuoteId, m.PayloadJson);
                 Dispatched.Add((m.Id, result));
@@ -178,7 +221,8 @@ public class OutboxTests
     {
         private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
 
-        public Queue<OutboxMessage> Queue { get; } = new();
+        /// <summary>Brief 24 step 3: one FIFO per session id (the quote), as Service Bus sessions deliver.</summary>
+        public Dictionary<string, Queue<OutboxMessage>> Sessions { get; } = new(StringComparer.Ordinal);
         public List<OutboxMessage> Sent { get; } = [];
         public List<string> DeadLetters { get; } = [];
         public int SendAttempts { get; private set; }
@@ -201,7 +245,13 @@ public class OutboxTests
             else
             {
                 Sent.Add(message);
-                Queue.Enqueue(message);
+                var session = message.QuoteId ?? CommandHeaders.NoQuoteSession;
+                if (!Sessions.TryGetValue(session, out var queue))
+                {
+                    Sessions[session] = queue = new Queue<OutboxMessage>();
+                }
+
+                queue.Enqueue(message);
             }
 
             if (FailAfterSend-- > 0)

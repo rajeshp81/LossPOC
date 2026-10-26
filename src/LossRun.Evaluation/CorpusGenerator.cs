@@ -17,12 +17,26 @@ public static class CorpusGenerator
     // 0.3.0 (corpus v3, brief 13): v2 plus WCIO codes, cumulative trauma, litigation, recoveries, last day worked (printed by the
     // XLSX and CSV layouts) and payroll/FTE submission context; the extra fields draw from a second random stream, so v2's
     // claims, amounts and PDF bytes are unchanged.
-    public const string Version = "corpus-gen-0.3.0";
+    // 0.4.0 (brief 19, ADR 0018): a separate constructs plan (--constructs) — two-line records, one table per claim with loose
+    // lines, stacked two-field cells, component-sum headers — so the spec-language constructs stay covered; the v3 plan and its
+    // output are unchanged.
+    // 0.5.0 (brief 19 Answers 5): corpus v4 (--v4) = the v3 plan, then the constructs plan, in one corpus and one deck table;
+    // the v3 plan runs first on the same random stream, so v3's documents are unchanged by seed.
+    // 0.6.0 (brief 20 §2): c7 prints claim numbers of three shapes (as after a carrier's system migration) and, on every
+    // other claim, a file number on the claim-number line; only the construct carriers change, so v3 is unchanged by seed.
+    // 0.7.0 (brief 22 Answers 1): corpus v5 (--v5) = corpus v4, then c10 (measures as rows: one row per measure under component
+    // columns); c10 runs last on the same random stream, so v4's documents are unchanged by seed. --constructs also emits c10.
+    // 0.8.0 (brief 23 §2): the truth keeps rows of another line of business (c5 non-wc-rows) on the period's keptRows, as
+    // replay now does; the rows are moved after rendering, so every file is unchanged by seed.
+    // 0.9.0 (brief 31 item 1): coded values name their code-sets.json table (WCIO-Nature, WCIO-Cause, WCIO-PartOfBody), as the
+    // schema says, not "WCIO"; truth only, on the same random stream, so every rendered file is unchanged by seed.
+    public const string Version = "corpus-gen-0.9.0";
 
     /// <summary>Test password for the protected variants (synthetic; supplied to the pipeline as configuration).</summary>
     public const string Password = "synthetic-pass-08";
 
-    private sealed record Plan(CarrierProfile Carrier, int Truths, string[] Renderings, string[] Edges, int PasswordVariants, int Bundles);
+    private sealed record Plan(CarrierProfile Carrier, int Truths, string[] Renderings, string[] Edges, int PasswordVariants, int Bundles,
+        Func<LossRunDocument, LossRunDocument>? Transform = null, string? Construct = null);
 
     private static readonly string[] PdfRenderings = [InputTypes.NativePdf, InputTypes.Scan300, InputTypes.Scan200, InputTypes.Fax150];
 
@@ -44,6 +58,21 @@ public static class CorpusGenerator
         new(Carriers.PlaceholderAssurance, 40, [InputTypes.Csv],
             [Strata.NonWcRows, Strata.NonCa, Strata.MissingYear, Strata.NonWcRows, Strata.PartialRun, Strata.NonCa, Strata.ClosedOnly, Strata.NonWcRows, Strata.Reopened,
              Strata.CatOutlier, Strata.NonWcRows, Strata.MultiPolicy, Strata.NonWcRows], 0, 0),
+    ];
+
+    /// <summary>ADR 0018 constructs (brief 19): one fictitious carrier per construct, native renderings only, six documents each.</summary>
+    private static readonly Plan[] ConstructPlans =
+    [
+        new(Carriers.HypotheticalMutual, 6, [InputTypes.NativePdf], [], 0, 0, Construct: Strata.TwoLineRecords),
+        new(Carriers.SpecimenIndemnity, 6, [InputTypes.NativePdf], [], 0, 0, Construct: Strata.ClaimPerTable),
+        new(Carriers.IllustrativeComp, 6, [InputTypes.NativePdf], [], 0, 0, Construct: Strata.StackedColumns),
+        new(Carriers.SampleComposite, 6, [InputTypes.Csv], [], 0, 0, Renderers.IndemnityMedicalTotals, Strata.ComponentSum),
+    ];
+
+    /// <summary>Corpus v5 additions (brief 22 Answers 1): the measures-as-rows construct, after the v4 plans.</summary>
+    private static readonly Plan[] V5Plans =
+    [
+        new(Carriers.ExemplarCasualty, 6, [InputTypes.NativePdf], [], 0, 0, Construct: Strata.MeasuresAsRows),
     ];
 
     /// <summary>Documents per stratum and the narrative share the plans produce (no rendering; checked by tests).</summary>
@@ -74,7 +103,10 @@ public static class CorpusGenerator
 
     private static string? EdgeFor(Plan plan, int truth) => truth % EdgeEvery == 1 && plan.Edges.Length > 0 ? plan.Edges[truth / EdgeEvery % plan.Edges.Length] : null;
 
-    public static CorpusManifest Generate(string outDir, int seed, Action<string>? log = null)
+    /// <param name="constructs">Generate the ADR 0018 constructs plan instead of the corpus v3 plan.</param>
+    /// <param name="v4">Generate corpus v4: the v3 plan followed by the constructs plan.</param>
+    /// <param name="v5">Generate corpus v5: corpus v4 followed by the measures-as-rows construct (c10).</param>
+    public static CorpusManifest Generate(string outDir, int seed, Action<string>? log = null, bool constructs = false, bool v4 = false, bool v5 = false)
     {
         PdfFonts.Configure();
         Directory.CreateDirectory(Path.Combine(outDir, "docs"));
@@ -85,7 +117,7 @@ public static class CorpusGenerator
         var v3 = new Random(seed * 7919 + 13); // corpus v3 fields: a stream of their own (see Version)
         var contexts = new Dictionary<LossRunDocument, SubmissionTruth>(ReferenceEqualityComparer.Instance);
 
-        foreach (var plan in Plans)
+        foreach (var plan in constructs ? [.. ConstructPlans, .. V5Plans] : v5 ? [.. Plans, .. ConstructPlans, .. V5Plans] : v4 ? [.. Plans, .. ConstructPlans] : Plans)
         {
             var logical = 0;
             void Emit(LossRunDocument truth, List<string> strata, string inputType, Rendered rendered, byte[] bytes, int pages, List<TruthSegment>? others = null,
@@ -118,6 +150,7 @@ public static class CorpusGenerator
                 }
 
                 TruthFactory.EnrichV3(truth, v3);
+                truth = plan.Transform?.Invoke(truth) ?? truth;
                 contexts[truth] = TruthFactory.Context(truth, v3);
                 return truth;
             }
@@ -125,8 +158,14 @@ public static class CorpusGenerator
             for (var i = 0; i < plan.Truths; i++, logical++)
             {
                 var strata = EdgeFor(plan, i) is { } edge ? [edge] : new List<string>();
+                if (plan.Construct is { } construct)
+                {
+                    strata.Add(construct);
+                }
+
                 var truth = NewTruth(strata);
                 var native = Renderers.Render(plan.Carrier, truth);
+                TruthFactory.KeepOtherLines(truth);
                 foreach (var inputType in plan.Renderings)
                 {
                     var bytes = inputType is InputTypes.NativePdf or InputTypes.Xlsx or InputTypes.Csv ? native.Bytes : Renderers.Scan(native.Bytes, inputType, random);

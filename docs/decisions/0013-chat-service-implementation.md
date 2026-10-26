@@ -74,3 +74,44 @@ Building it turned up five constraints:
   - set `chat_model`.
 - Search and the app are in different regions (Central US and East US 2). That adds ~30–60 ms per search call and is negligible next to model latency.
 - Chat answers are as good as the system of record. The eval scores against `GET /quotes/{id}/claims`, not corpus truth, which the evaluation harness scores separately.
+
+## Amendment (brief 24 steps 5 and 6, 2026-10-25): corrections, review status, tool policy, conversation memory
+
+**Corrections and review status (step 5; review plan 2026-10-25 §5).**
+- **Two new tools.**
+  - `explain_value`: the printed value with an `S#` ref to the unmodified page chunk, the current value with its field status, and the corrections chain (reviewer, role, time, revision, superseded override, verbatim rationale).
+  - `get_review_status`: review state, revision and field-status counts per document.
+- **Review state on rows.** `query_claims` rows carry `reviewState` and the claim's non-approved fields.
+- **Rejected documents** are out of every scope (`DocumentsInScopeAsync`).
+- **`ToolPolicy` by role.** Applicants get no `explain_value` and no `reported` view. A disallowed tool is not offered to the model, and a call to it is refused and traced.
+- **Fact guard.** It checks quoted passages, dates and reviewers named after "by"/"reviewer" against this turn's tool output. Misses go to `ChatTurnResult.unverified` and a `fact-guard` trace entry.
+- **Index invariance.** A decision never rewrites indexed page text (test).
+- **Prompt** `chat-v2`.
+
+**Conversation memory (step 6; plan §4 changes 2, 3, 5).**
+- **Conversation facts.** Built from every prior turn's persisted citations: documents, claim numbers and metrics with the turns that cited them, newest first, deduplicated, capped at 1,500 tokens. The block carries identifiers only and states that earlier refs are not valid this turn. It is sent as a system message.
+- **Verbatim window.** The newest Q/A pairs within `Chat:HistoryTokenBudget` (default 6,000 tokens), at least the last two. `Chat:HistoryTurns` (default 12) is now a ceiling. Both are read in `Program.cs`.
+- **Ledger.** The ledger row's tool trace gets a `history` entry: which prior turns were verbatim, the facts-block size and the budget. `dbo.ChatTurn` is a ledger table and cannot gain columns; the trace JSON is how it is recorded.
+- **Token counting.** The model's tokenizer data (o200k) is not in the local package cache. `Microsoft.ML.Tokenizers` 2.0.0 is present, but its encoding data ships as a separate package. Counts are therefore estimated at four characters per token, which leans high for English prose and money.
+
+**Framework check (`Microsoft.Agents.AI` 1.25.0, from the local NuGet cache only).** Read from the package's XML docs and its metadata (`ExperimentalAttribute` per type):
+- **Compaction is experimental.** `Microsoft.Agents.AI.Compaction` provides `CompactionProvider` and the strategies `SlidingWindow…`, `Truncation…`, `ToolResult…`, `Summarization…`, `ContextWindow…`, `Pipeline…` and `ChatReducer…`. Every one of these types is `[Experimental("MAAI001")]`.
+- **Sessions and history are stable.** `AgentSession` / `ChatClientAgentSession`, `ChatHistoryProvider` and `InMemoryChatHistoryProvider` (with a chat reducer trigger) are not marked experimental. `AgentSessionStore` is (`MAAI001`).
+- **Decision: nothing adopted in brief 24.**
+  - The facts block and the budgeted window are ours, about 150 lines with no model call.
+  - The rolling summary (plan §4 change 4) is left for production. Use `SummarizationCompactionStrategy` once it leaves `MAAI001`; until then, our own summary per conversation.
+  - Moving the window onto `ChatClientAgentSession` + `ChatHistoryProvider` is possible today with stable types. It would change how history is persisted, which the ledger already does, so it waits for a reason beyond tidiness.
+
+**Not run yet.** `lossrun eval chat-corrections` and `lossrun eval chat-multiturn` (5 × 8) are written and unit-checked offline. Their first run is brief 24 step 7.
+
+## Amendment 2 (brief 24 step 7 Answers, 2026-10-25): follow-ups, corrections listing, open includes reopened
+
+- **Why.** The first runs of `chat-corrections` (6/10) and `chat-multiturn` (30/40) failed their gates. Fixes:
+  - **Corrections listing.** `explain_value` without a claim number lists every correction in scope, newest first, capped at 50 with a `more` count. It is the same tool with optional parameters.
+  - **Follow-ups.** Each turn records its last result set and filter (`last-result` trace entry). The next turn's facts block opens with "Last result (turn N)". Prompt rule 8 (`chat-v3`) resolves pronouns and "those / of those / its" against it first, keeps its filter, and asks one clarifying question on a two-way reading.
+  - **Open includes reopened.** `status: open` includes reopened, as `open_claim_count` already did.
+- **The 28/30 in `eval chat`** was neither the verified-only view (chat reads the adjusted view) nor memory (single-turn questions). `query_claims` totals had no per-component sums, so "total indemnity paid" and "total medical incurred" depended on the model choosing `compute_metric`. The totals now carry each component. A model that answered twice in one stream wrote two JSON objects; the parser now keeps the last.
+- **Superseded pages (brief 32 Answers 2).**
+  - Today a reopen is the only superseded case: the document's chunks carry `superseded` until it is decided again (`approved`).
+  - When a re-process path exists, a document re-processed under a newer format version will mark its old pages superseded.
+  - A retired format version alone does not, because its pages are probably right.

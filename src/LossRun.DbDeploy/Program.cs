@@ -2,8 +2,8 @@ using System.Diagnostics;
 using LossRun.Data;
 using LossRun.DbDeploy;
 
-// lossrun-db (brief 09): deploy | plan | validate | emit | backfill | audit-proof.
-//   --connection "Server=tcp:<server>.database.windows.net,1433;Database=lossrunpoc;Authentication=Active Directory Default;Encrypt=True;"
+// lossrun-db (brief 09): deploy [--check] | plan | validate | emit | backfill | audit-proof.
+//   --connection "Server=tcp:<server>.database.windows.net,1433;Database=<sql-database>;Authentication=Active Directory Default;Encrypt=True;"
 //   --master db/master.xml   --param appPrincipalName=<function app name>
 // Keyless: Entra token auth via the connection string; no SQL logins.
 string? Option(string name) => args.SkipWhile(a => a != name).Skip(1).FirstOrDefault();
@@ -52,6 +52,24 @@ switch (command)
         return command == "validate" && drift > 0 ? 1 : 0;
     }
 
+    case "deploy" when args.Contains("--check"):
+    {
+        // Brief 23 Answers 4: the deploy scripts refuse to deploy app code while changesets are pending (a live outage came
+        // from brief 21's changeset never reaching the database). Exit 3: pending; exit 1: drifted; 0: up to date.
+        var plan = await new Deployer(connection, changesets, parameters).PlanAsync();
+        var pending = plan.Where(s => s.Action is "apply" or "rerun").ToList();
+        var drifted = plan.Where(s => s.Action == "drift").ToList();
+        foreach (var step in pending.Concat(drifted))
+        {
+            Console.WriteLine($"  {step.Action,-7} {step.Changeset.Key} ({step.Changeset.File})");
+        }
+
+        Console.WriteLine(pending.Count == 0 && drifted.Count == 0
+            ? $"database up to date: {plan.Count} changesets applied"
+            : $"database NOT up to date: {pending.Count} pending, {drifted.Count} drifted. Run lossrun-db deploy first.");
+        return drifted.Count > 0 ? 1 : pending.Count > 0 ? 3 : 0;
+    }
+
     case "deploy":
     {
         Console.WriteLine($"deploying {changesets.Count} changesets from {master}");
@@ -83,7 +101,7 @@ switch (command)
     }
 
     default:
-        Console.Error.WriteLine("usage: lossrun-db deploy|plan|validate|emit|backfill|audit-proof [--connection <conn>] [--master db/master.xml] [--param name=value] [--out file]");
+        Console.Error.WriteLine("usage: lossrun-db deploy [--check]|plan|validate|emit|backfill|audit-proof [--connection <conn>] [--master db/master.xml] [--param name=value] [--out file]");
         return 2;
 }
 

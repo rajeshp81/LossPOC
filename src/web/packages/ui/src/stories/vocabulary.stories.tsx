@@ -26,7 +26,7 @@ export const Routing: Story = () => (
     <RoutingBadge routing={{ tier: "ReplayAccepted", badge: "format learned · shadow 2/3: Fictional Casualty Group fictional-casualty-group-pdf v1 · 0 LLM calls", formatStatus: "shadow" }} />
     <RoutingBadge routing={{ tier: "Learned", badge: "new format → learn path", modelCalls: 1 }} />
     <RoutingBadge routing={{ tier: "Review", badge: "needs review: Synthetic Mutual Insurance Co. synthetic-mutual-pdf v5" }} />
-    <RoutingBadge routing={{ tier: "ReplayAccepted", formatRef: "amtrust-pdf@2", modelCalls: 0 }} />
+    <RoutingBadge routing={{ tier: "ReplayAccepted", formatRef: "example-carrier-pdf@2", modelCalls: 0 }} />
   </div>
 );
 Routing.storyName = "RoutingBadge — tiers, shadow, fallback text";
@@ -70,7 +70,7 @@ export const Stepper: Story = () => (
 Stepper.storyName = "ProcessingStepper — waiting, running, ready";
 
 const manifest: ManifestRow[] = [
-  { documentId: "d1", fileName: "amtrust-loss-run-2026.pdf", pageRange: "1-6", classification: "LossRun", status: "processed", routingTier: "ReplayAccepted", claimCount: 47 },
+  { documentId: "d1", fileName: "example-carrier-loss-run-2026.pdf", pageRange: "1-6", classification: "LossRun", status: "processed", routingTier: "ReplayAccepted", claimCount: 47 },
   { documentId: "d2", fileName: "pie-loss-run-2024.pdf", pageRange: "1-3", classification: "LossRun", status: "awaiting-review", reason: "Period 2023 subtotal does not match extracted rows (R-10)", claimCount: 12 },
   { documentId: "d3", fileName: "payroll-report-2025.pdf", pageRange: "1-2", classification: "Payroll", status: "kept-not-processed", reason: "Payroll report" },
   { documentId: "d4", fileName: "old-scan.tif", classification: "image/tiff", status: "unsupported", reason: "Image could not be read (0 words recognized)" },

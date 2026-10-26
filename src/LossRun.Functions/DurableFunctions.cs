@@ -3,11 +3,12 @@ using LossRun.Api.Contracts;
 using LossRun.Orchestration;
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.DurableTask;
+using Microsoft.Extensions.Logging;
 
 namespace LossRun.Functions;
 
 /// <summary>Thin triggers over LossRun.Orchestration (logic and tests live there).</summary>
-public sealed class DurableFunctions(UploadActivities activities)
+public sealed class DurableFunctions(UploadActivities activities, ILogger<DurableFunctions> logger)
 {
     [Function(OrchestratorNames.IngestUpload)]
     public static Task<UploadSummary> IngestUpload([OrchestrationTrigger] TaskOrchestrationContext context) =>
@@ -29,10 +30,23 @@ public sealed class DurableFunctions(UploadActivities activities)
     }
 
     [Function(ActivityNames.ParseFile)]
-    public Task<ParseResult> ParseFile([ActivityTrigger] FileWork file)
+    public async Task<ParseResult> ParseFile([ActivityTrigger] FileWork file)
     {
         Tag(file.UploadId, null);
-        return activities.ParseFileAsync(file);
+        var result = await activities.ParseFileAsync(file);
+        foreach (var miss in result.CacheMisses ?? [])
+        {
+            logger.LogInformation("CU cache miss on {UploadId}: {Miss}", file.UploadId, miss); // brief 34 Answers 1: which hash moved
+        }
+
+        return result;
+    }
+
+    [Function(ActivityNames.FailUpload)]
+    public Task FailUpload([ActivityTrigger] FailInput input)
+    {
+        Tag(input.UploadId, null);
+        return activities.FailUploadAsync(input);
     }
 
     [Function(ActivityNames.RecordItems)]

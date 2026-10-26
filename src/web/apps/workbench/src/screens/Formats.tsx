@@ -5,12 +5,14 @@ import { useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, X } from "lucide-react";
 import { DataTable, StateMessage, StatusBadge, dateTime, type Status } from "@lossrun/ui";
 import { sendJson, HttpError } from "../api/client.ts";
-import { useFormats, useMe } from "../api/queries.ts";
-import type { FormatSummary } from "../api/types.ts";
+import { useAliases, useFormats, useMe } from "../api/queries.ts";
+import type { FormatSummary, LearnedAlias } from "../api/types.ts";
+import { AliasStatusBadge, evidenceText, fieldLabel } from "../document/aliases.tsx";
 import { Page } from "../shell/Shell.tsx";
 import { useTitle } from "../shell/hooks.ts";
 
 const helper = createColumnHelper<FormatSummary>();
+const aliasHelper = createColumnHelper<LearnedAlias>();
 
 const STATUS: Record<string, { status: Status; label: string }> = {
   active: { status: "verified", label: "Active" },
@@ -66,7 +68,46 @@ export function FormatsScreen() {
       ) : null}
       {!canRetire ? <p className="lr-meta">Retiring a format is for UWManager and Admin roles.</p> : null}
       <RetireDialog format={retiring} onClose={() => setRetiring(null)} />
+      <LearnedAliases formatIds={[...new Set((formats.data ?? []).map((f) => f.formatId))]} />
     </Page>
+  );
+}
+
+/**
+ * Learned glossary aliases (ADR 0019): the printed headers learns mapped that the glossary did not know. A candidate is
+ * used only once a reviewer confirms its format or it has verified on 3 documents across 2 formats; a correction retires it.
+ */
+function LearnedAliases({ formatIds }: { formatIds: string[] }) {
+  const [formatId, setFormatId] = useState("");
+  const aliases = useAliases(formatId || null);
+  const columns = useMemo(
+    () => [
+      aliasHelper.accessor("header", { header: "Printed header", meta: { rowHeader: true }, cell: (i) => <span className="lr-num">“{i.getValue()}”</span> }),
+      aliasHelper.accessor((a) => fieldLabel(a.canonicalField), { id: "field", header: "Maps to", cell: (i) => <>{i.getValue()} <span className="lr-meta">{i.row.original.canonicalField}</span></> }),
+      aliasHelper.accessor("status", { header: "Status", cell: (i) => <AliasStatusBadge status={i.getValue()} /> }),
+      aliasHelper.accessor((a) => `${a.formatId} v${a.formatVersion}`, { id: "introducedBy", header: "Learned by format" }),
+      aliasHelper.accessor((a) => evidenceText(a), { id: "evidence", header: "Verified on" }),
+      aliasHelper.accessor((a) => a.status === "retired" ? a.retiredReason ?? "retired" : a.activationReason ?? "awaiting a reviewer or more verifications", { id: "why", header: "Why" }),
+    ],
+    [],
+  );
+  return (
+    <section className="aliases-registry" aria-labelledby="aliases-registry-title">
+      <h2 id="aliases-registry-title">Learned glossary aliases</h2>
+      <p className="lr-muted">Headers a verified learn mapped that the glossary did not know. Candidates are not used until a reviewer confirms their format or they verify on 3 documents across 2 formats; a correction retires one.</p>
+      <div className="lr-field aliases-registry__filter">
+        <label className="lr-label" htmlFor="alias-format">Format</label>
+        <select id="alias-format" className="lr-select" value={formatId} onChange={(e) => setFormatId(e.target.value)}>
+          <option value="">All formats</option>
+          {formatIds.map((f) => <option key={f} value={f}>{f}</option>)}
+        </select>
+      </div>
+      {aliases.isLoading ? <StateMessage kind="loading">Loading the learned aliases…</StateMessage> : null}
+      {aliases.isError ? <StateMessage kind="error">The learned aliases could not be loaded.</StateMessage> : null}
+      {aliases.data ? (
+        <DataTable data={aliases.data} columns={columns} caption={`Learned aliases (${aliases.data.length})`} getRowId={(a) => a.id ?? `${a.header}|${a.canonicalField}`} />
+      ) : null}
+    </section>
   );
 }
 

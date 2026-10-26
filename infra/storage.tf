@@ -39,6 +39,30 @@ resource "azurerm_storage_container" "data" {
   container_access_type = "private"
 }
 
+# Brief 30 item 50: outside the POC the Function App identities get Storage Blob Data Owner per container, not on the
+# account, so they can no longer create the Functions host's own containers; Terraform creates them up front. (The POC's
+# host created them itself and its identities keep the account-level role.)
+locals {
+  functions_host_containers = local.org_posture ? { "azure-webjobs-hosts" = true, "azure-webjobs-secrets" = true } : {}
+}
+
+resource "azurerm_storage_container" "functions_host" {
+  for_each = local.functions_host_containers
+
+  name                  = each.key
+  storage_account_id    = azurerm_storage_account.poc.id
+  container_access_type = "private"
+}
+
+locals {
+  # Resource manager ids of the containers role assignments may be scoped to.
+  blob_container_ids = merge(
+    { for name, c in azurerm_storage_container.data : name => c.id },
+    { for name, c in azurerm_storage_container.quote_mock : name => c.id },
+    { for name, c in azurerm_storage_container.functions_host : name => c.id },
+  )
+}
+
 # azurerm_storage_container cannot enable version-level immutability, so azapi.
 resource "azapi_resource" "uploads_container" {
   type      = "Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01"

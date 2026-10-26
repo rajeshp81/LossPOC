@@ -42,7 +42,7 @@ public sealed record ChatTurnUsage(int ModelCalls, long InputTokens, long Cached
 /// <param name="CapNote">Set when the per-turn cap (6 tool calls, 12 document chunks) stopped a tool.</param>
 public sealed record ChatTurnResult(string TurnId, string ConversationId, string UserId, string Role, string Scope, string? QuoteId, string? WorkspaceId,
     string Question, string Text, bool NotFound, IReadOnlyList<ChatCitation> Citations, IReadOnlyList<ChatToolCall> ToolTrace, ChatTurnUsage Usage,
-    DateTimeOffset At, IReadOnlyList<string>? InvalidCitations = null, string? CapNote = null);
+    DateTimeOffset At, IReadOnlyList<string>? InvalidCitations = null, string? CapNote = null, IReadOnlyList<string>? Unverified = null);
 
 /// <summary><c>GET /chat/conversations/{id}</c>: the caller's own turns, oldest first.</summary>
 public sealed record ChatConversation(string ConversationId, IReadOnlyList<ChatTurnResult> Turns);

@@ -120,9 +120,11 @@ public class ScopeLeakageTests
     [Fact]
     public void The_search_filter_is_exactly_the_scope()
     {
-        Assert.Equal("scope eq 'quote' and quoteId eq 'Q-2026-018342'", ChatScope.ForQuote("Q-2026-018342").ODataFilter());
-        Assert.Equal("scope eq 'workspace' and workspaceId eq 'ws-1'", ChatScope.ForWorkspace("ws-1").ODataFilter());
-        Assert.Equal("scope ne 'workspace'", ChatScope.Org().ODataFilter());
+        Assert.Equal("scope eq 'quote' and quoteId eq 'Q-2026-018342'", ChatScope.ForQuote("Q-2026-018342").ODataFilter(includeRejected: true));
+        Assert.Equal("scope eq 'workspace' and workspaceId eq 'ws-1'", ChatScope.ForWorkspace("ws-1").ODataFilter(includeRejected: true));
+        Assert.Equal("scope ne 'workspace'", ChatScope.Org().ODataFilter(includeRejected: true));
+        // Brief 30 item 8: by default the filter also leaves out rejected and superseded documents.
+        Assert.Equal("scope ne 'workspace' and (reviewStatus eq null or (reviewStatus ne 'rejected' and reviewStatus ne 'superseded'))", ChatScope.Org().ODataFilter());
         Assert.Throws<ArgumentException>(() => ChatScope.Parse(ChatScopes.Quote, "Q-A", "ws-1"));
         Assert.Throws<ArgumentException>(() => ChatScope.Parse(ChatScopes.Org, "Q-A", null));
     }

@@ -170,7 +170,9 @@ public sealed class ChatFunctions(ChatRuntime chat, IAuthenticator authenticator
         }
     }
 
-    private Task<Caller?> AuthAsync(HttpRequest req) => authenticator.AuthenticateAsync(req.Headers.Authorization.FirstOrDefault(), req.HttpContext.RequestAborted);
+    /// <remarks>Brief 25 Answers 2: the quote system's identity has no chat or workspace access (treated as unauthenticated here).</remarks>
+    private async Task<Caller?> AuthAsync(HttpRequest req) =>
+        await authenticator.AuthenticateAsync(req.Headers.Authorization.FirstOrDefault(), req.HttpContext.RequestAborted) is { Role: not Roles.QuoteSystem } caller ? caller : null;
 
     private static IActionResult Unauthorized() =>
         new JsonResult(new ApiError("unauthorized", "Send an Entra ID bearer token (or Basic credentials on the demo host)."), CanonicalJson.Options) { StatusCode = 401 };

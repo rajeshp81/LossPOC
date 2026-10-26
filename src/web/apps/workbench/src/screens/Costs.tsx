@@ -6,6 +6,7 @@ import type { CostSummary } from "../api/types.ts";
 import { Page } from "../shell/Shell.tsx";
 import { useTitle } from "../shell/hooks.ts";
 import { ChartFrame, EChart, chartTokens } from "../analytics/charts.tsx";
+import { costTooltip } from "../analytics/tooltip.ts";
 
 type Tokens = ReturnType<typeof chartTokens>;
 type Line = CostSummary["documents"][number];
@@ -40,7 +41,7 @@ export function CostsScreen() {
       return {
         grid: { left: 64, right: 16, top: 32, bottom: 28 },
         legend: { top: 0, textStyle: { color: t.ink2 } },
-        tooltip: { trigger: "item", formatter: (p: { data: [string, number, string]; seriesName: string }) => `${p.data[2]}<br/>${p.seriesName} · ${usd(p.data[1], 4)}` },
+        tooltip: { trigger: "item", formatter: costTooltip },
         xAxis: { type: "time", axisLabel: { color: t.ink2 } },
         yAxis: { type: "value", axisLabel: { color: t.ink2, formatter: (v: number) => usd(v, 3) }, splitLine: { lineStyle: { color: t.line } } },
         series: paths.map((p) => ({ name: PATH_WORD[p] ?? p, type: "scatter", symbolSize: 6, data: (c?.documents ?? []).filter((d) => d.path === p && !d.computedAt.startsWith("0001")).map((d) => [d.computedAt, d.costUsd, d.documentId]), itemStyle: { color: color[p] ?? t.ink2 } })),

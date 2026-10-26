@@ -17,6 +17,10 @@ internal sealed class FakeOrchestrationContext(string instanceId, FakeOrchestrat
     {
         public Dictionary<string, Func<object?, Task<object?>>> Activities { get; } = new(StringComparer.Ordinal);
         public List<(string Instance, string Activity, object? Input)> ActivityCalls { get; } = [];
+        public Dictionary<string, TaskOptions?> ActivityOptions { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Brief 33: the waits the retry loops asked for (the handler's or the policy's timer), in order.</summary>
+        public List<TimeSpan> RetryTimers { get; } = [];
         public Dictionary<string, List<object>> Statuses { get; } = new(StringComparer.Ordinal);
         public List<string> SubOrchestrations { get; } = [];
         public Queue<object> Events { get; } = new();
@@ -73,19 +77,87 @@ internal sealed class FakeOrchestrationContext(string instanceId, FakeOrchestrat
 
     public override T GetInput<T>() => throw new NotSupportedException();
 
+    /// <summary>
+    /// One activity call, retried as the Durable worker does (brief 33): with a retry policy, up to <c>MaxNumberOfAttempts</c> while
+    /// <c>HandleFailure</c> allows it; with a retry handler, while the handler returns true for a <see cref="RetryContext"/> of the last attempt.
+    /// An exception the activity throws reaches the orchestrator as a <see cref="TaskFailedException"/> whose details are built the way the
+    /// worker's conversion builds them (type full name, message, the app's exception properties, the inner chain; tools/capture-failures).
+    /// </summary>
     public override async Task<T> CallActivityAsync<T>(TaskName name, object? input = null, TaskOptions? options = null)
     {
-        lock (harness.ActivityCalls)
+        var started = harness.Now;
+        for (var attempt = 1; ; attempt++)
         {
-            harness.ActivityCalls.Add((instanceId, name.Name, input));
-            harness.Now = harness.Now.AddMilliseconds(100);
-        }
+            lock (harness.ActivityCalls)
+            {
+                harness.ActivityCalls.Add((instanceId, name.Name, input));
+                harness.ActivityOptions[name.Name] = options;
+                harness.Now = harness.Now.AddMilliseconds(100);
+            }
 
-        var result = await harness.Activities[name.Name](input);
-        return (T)result!;
+            try
+            {
+                var result = await harness.Activities[name.Name](input);
+                return (T)result!;
+            }
+            catch (Exception e) when (options?.Retry is not null)
+            {
+                var failed = e as TaskFailedException ?? new TaskFailedException(name.Name, attempt, Details(e));
+                var retry = options.Retry!;
+                if (retry.Policy is { } policy)
+                {
+                    if (attempt >= policy.MaxNumberOfAttempts || policy.Handle?.Invoke(failed) == false)
+                    {
+                        throw failed;
+                    }
+
+                    var wait = TimeSpan.FromTicks((long)(policy.FirstRetryInterval.Ticks * Math.Pow(policy.BackoffCoefficient, attempt - 1)));
+                    harness.RetryTimers.Add(wait);
+                    harness.Now += wait;
+                    continue;
+                }
+
+                if (retry.Handler is { } handler)
+                {
+                    _inRetryHandler = true;
+                    try
+                    {
+                        if (await handler(new RetryContext(this, attempt, failed.FailureDetails, harness.Now - started, CancellationToken.None)))
+                        {
+                            continue;
+                        }
+                    }
+                    finally
+                    {
+                        _inRetryHandler = false;
+                    }
+                }
+
+                throw failed;
+            }
+        }
     }
 
-    public override Task CreateTimer(DateTime fireAt, CancellationToken cancellationToken) =>
+    /// <summary>Failure details as the worker's conversion produces them (captured: type, message, provider properties, inner chain).</summary>
+    public static TaskFailureDetails Details(Exception e) => new(e.GetType().FullName!, e.Message, e.StackTrace, e.InnerException is { } inner ? Details(inner) : null,
+        ExceptionProperties.Of(e) is { } p ? new Dictionary<string, object?>(p) : null);
+
+    private bool _inRetryHandler;
+
+    /// <summary>A retry handler's wait is recorded and passed at once (the clock moves), so a test reads the delays without waiting for them.</summary>
+    public override Task CreateTimer(DateTime fireAt, CancellationToken cancellationToken)
+    {
+        if (_inRetryHandler)
+        {
+            harness.RetryTimers.Add(fireAt - harness.Now);
+            harness.Now = fireAt;
+            return Task.CompletedTask;
+        }
+
+        return OtherTimer(cancellationToken);
+    }
+
+    private Task OtherTimer(CancellationToken cancellationToken) =>
         harness.TimerDelay is { } delay ? Task.Delay(delay, cancellationToken)
         : harness.FireTimers ? Task.CompletedTask : Task.Delay(Timeout.Infinite, cancellationToken).ContinueWith(_ => { }, TaskScheduler.Default);
 

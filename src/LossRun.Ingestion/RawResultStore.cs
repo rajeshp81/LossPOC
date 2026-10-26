@@ -10,7 +10,12 @@ public interface IRawResultStore
 {
     /// <returns>The stored path, e.g. <c>extractions/doc-1234/layout.json</c>.</returns>
     Task<string> SaveAsync(string documentId, string name, string json, CancellationToken cancellationToken);
+
+    /// <summary>Brief 33: the stored result and its path, or null (a re-delivered parse reuses it instead of calling Content Understanding again).</summary>
+    Task<RawResult?> TryGetAsync(string documentId, string name, CancellationToken cancellationToken);
 }
+
+public sealed record RawResult(string Json, string Path);
 
 public sealed class BlobRawResultStore(BlobContainerClient container) : IRawResultStore
 {
@@ -20,6 +25,20 @@ public sealed class BlobRawResultStore(BlobContainerClient container) : IRawResu
         await blob.UploadAsync(BinaryData.FromString(json), new BlobUploadOptions { HttpHeaders = new BlobHttpHeaders { ContentType = "application/json" } },
             cancellationToken).ConfigureAwait(false);
         return $"{container.Name}/{documentId}/{name}";
+    }
+
+    public async Task<RawResult?> TryGetAsync(string documentId, string name, CancellationToken cancellationToken)
+    {
+        var blob = container.GetBlobClient($"{documentId}/{name}");
+        try
+        {
+            var content = await blob.DownloadContentAsync(cancellationToken).ConfigureAwait(false);
+            return new RawResult(content.Value.Content.ToString(), $"{container.Name}/{documentId}/{name}");
+        }
+        catch (Azure.RequestFailedException e) when (e.Status == 404)
+        {
+            return null;
+        }
     }
 }
 
@@ -40,5 +59,11 @@ public sealed class InMemoryRawResultStore(string? mirrorDirectory = null) : IRa
         }
 
         return path;
+    }
+
+    public Task<RawResult?> TryGetAsync(string documentId, string name, CancellationToken cancellationToken)
+    {
+        var path = $"extractions/{documentId}/{name}";
+        return Task.FromResult(Items.TryGetValue(path, out var json) ? new RawResult(json, path) : null);
     }
 }

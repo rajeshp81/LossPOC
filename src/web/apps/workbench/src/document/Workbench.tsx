@@ -14,6 +14,8 @@ type Selection =
 export interface WorkbenchProps {
   doc: DocumentResult;
   overrides: Map<string, AuditTrailEntry[]>;
+  /** Review (brief 24 step 4): values with typed changes not yet added to the decision; their cells show a draft chip. */
+  drafts?: ReadonlySet<string>;
   /** Review: outline failing cells in fail color. */
   outlineFailures?: boolean;
   /** Extra controls in the lineage panel for the selected value (the override form in Review). */
@@ -29,7 +31,7 @@ const helper = createColumnHelper<LedgerRow>();
  * the selected cell to its page region, and the lineage panel. Row trace (activate a claim number) shows every value of
  * the row at once (brief 11 §4 geometry). 768–1279px: source and ledger as tabs, lineage as a bottom sheet.
  */
-export function Workbench({ doc, overrides, outlineFailures, panelExtras, focusPath }: WorkbenchProps) {
+export function Workbench({ doc, overrides, drafts, outlineFailures, panelExtras, focusPath }: WorkbenchProps) {
   const width = useWidth();
   const [periodIndex, setPeriodIndex] = useState(0);
   const [page, setPage] = useState(1);
@@ -169,6 +171,7 @@ export function Workbench({ doc, overrides, outlineFailures, panelExtras, focusP
             <>
               {cellText(row.original.claim, c)}
               {overrides.has(path) ? <span className="lr-sr-only"> (overridden)</span> : null}
+              {drafts?.has(path) ? <span className="lr-badge lr-badge--review draft-chip">Draft<span className="lr-sr-only">: unsaved change</span></span> : null}
               {c.id === "claimNumber" ? <span className="lr-sr-only"> — press Enter to trace the whole row</span> : null}
             </>
           );
@@ -177,7 +180,7 @@ export function Workbench({ doc, overrides, outlineFailures, panelExtras, focusP
     const plain = LEDGER_COLUMNS.filter((c) => !c.group).map(leaf);
     const groups = (["Indemnity", "Medical", "Expense", "Total"] as const).map((g) => helper.group({ id: g, header: g, columns: LEDGER_COLUMNS.filter((c) => c.group === g).map(leaf) }));
     return [...plain, ...groups];
-  }, [overrides]);
+  }, [overrides, drafts]);
 
   const rowSel = selection?.mode === "row" ? selection : null;
   const facts = selectedPath ? factsFor(doc, selectedPath, overrides) : null;
@@ -190,7 +193,17 @@ export function Workbench({ doc, overrides, outlineFailures, panelExtras, focusP
       }
     : null;
 
-  const ledger = (
+  // ADR 0017: a summary-only run prints period rows, not claims; its ledger is the period table.
+  const summaryOnly = doc.document.policyPeriods.length > 0 && doc.document.policyPeriods.every((p) => p.detailLevel === "summaryOnly");
+  const onSelectPath = (path: string, el: HTMLElement) => {
+    returnFocus.current = el;
+    setSelection({ mode: "cell", path, cell: { rowId: "", columnId: "" } });
+  };
+  const ledger = summaryOnly ? (
+    <div className="ledger" ref={ledgerRef}>
+      <PeriodSummaryTable doc={doc} selectedPath={selectedPath} failing={failing} onSelect={onSelectPath} />
+    </div>
+  ) : (
     <div className="ledger" ref={ledgerRef}>
       {doc.document.policyPeriods.length > 1 ? (
         <TabSet
@@ -223,7 +236,7 @@ export function Workbench({ doc, overrides, outlineFailures, panelExtras, focusP
             traceable(lineageOf(doc, path)) || cell.columnId === "claimNumber" ? "lr-cell--traceable" : "",
           ].join(" ");
         }}
-        emptyText="This policy period printed no claims."
+        emptyText={doc.document.policyPeriods[periodIndex]?.noLossesStatement ? "The run states no losses for this policy period." : "This policy period printed no claims."}
       />
       <TotalsStrip
         doc={doc}
@@ -351,6 +364,83 @@ function Splitter({ value, onChange }: { value: number; onChange: (v: number) =>
       }}
       onPointerUp={() => (dragging.current = false)}
     />
+  );
+}
+
+type SummaryColumn = { id: string; label: string; count?: boolean };
+
+const SUMMARY_COLUMNS: SummaryColumn[] = [
+  { id: "claimCount", label: "Claims", count: true },
+  { id: "openCount", label: "Open", count: true },
+  { id: "closedCount", label: "Closed", count: true },
+  { id: "total.paid", label: "Paid" },
+  { id: "total.reserve", label: "Reserve" },
+  { id: "total.incurred", label: "Incurred" },
+  { id: "recoverySubrogation", label: "Subrogation" },
+  { id: "recoveries.deductible", label: "Deductible rec." },
+  { id: "recoveries.reinsurance", label: "Reinsurance rec." },
+  { id: "recoveries.sif", label: "SIF rec." },
+  { id: "recoveries.other", label: "Other rec." },
+];
+
+function valueAt(node: unknown, path: string): number | null {
+  const v = path.split(".").reduce<unknown>((o, k) => (o && typeof o === "object" ? (o as Record<string, unknown>)[k] : undefined), node);
+  return typeof v === "number" ? v : null;
+}
+
+/**
+ * ADR 0017: a summary-only loss run as one row per period (fiscal, report or policy year) with its printed counts, paid /
+ * reserve / incurred and recoveries. Every printed value is a button that shows where it was printed (lineage panel and
+ * thread), like the totals strip. Columns no period prints are left out.
+ */
+function PeriodSummaryTable({ doc, onSelect, selectedPath, failing }: { doc: DocumentResult; onSelect: (path: string, el: HTMLElement) => void; selectedPath: string | null; failing: Set<string> }) {
+  const periods = doc.document.policyPeriods;
+  const columns = SUMMARY_COLUMNS.filter((c) => periods.some((p) => valueAt(p.subtotals, c.id) !== null));
+  const label = (p: (typeof periods)[number]) => p.periodLabel ?? p.policyNumber ?? ([p.effectiveDate, p.expirationDate].filter(Boolean).join(" to ") || "Period");
+  return (
+    <div className="totals">
+      <table className="lr-table totals__table">
+        <caption>Period summary (summary-only loss run: no claim rows printed)</caption>
+        <thead>
+          <tr>
+            <th scope="col">Period</th>
+            {columns.map((c) => (
+              <th key={c.id} scope="col" className="num">{c.label}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {periods.map((p, i) => (
+            <tr key={i}>
+              <th scope="row">{label(p)}</th>
+              {columns.map((c) => {
+                const value = valueAt(p.subtotals, c.id);
+                const path = `policyPeriods[${i}].subtotals.${c.id}`;
+                const text = value === null ? "—" : c.count ? String(value) : money(value);
+                return (
+                  <td key={c.id} className="num">
+                    {value === null ? (
+                      <span aria-label="not printed">—</span>
+                    ) : (
+                      <button
+                        type="button"
+                        data-path={path}
+                        className={`totals__value${selectedPath === path ? " lr-cell--active" : ""}${failing.has(path) ? " lr-cell--fail" : ""}`}
+                        aria-pressed={selectedPath === path}
+                        aria-label={`${label(p)} ${c.label}: ${text}. Show where it was printed`}
+                        onClick={(e) => onSelect(path, e.currentTarget)}
+                      >
+                        {text}
+                      </button>
+                    )}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 

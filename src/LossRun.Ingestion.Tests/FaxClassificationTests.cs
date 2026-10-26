@@ -68,7 +68,7 @@ public class FaxClassificationTests
 
         var segment = Assert.Single(result.Documents[0].Segments);
         Assert.Equal("Other", segment.Category);
-        Assert.Equal("review", segment.DerivedDecision);
+        Assert.True(segment.DerivedDecision == "review", segment.DerivedConfidenceMethod);
         Assert.Contains("fallback", segment.DerivedConfidenceMethod);
         Assert.Equal(2, result.Documents.Count);
     }

@@ -57,6 +57,8 @@ paths:
                 payrollByPeriod: { type: string, description: 'JSON array of PeriodExposure (payroll in dollars); merged into the quote context (report 10 answer 1).' }
                 fteByPeriod: { type: string, description: 'JSON array of PeriodExposure (FTE count); merged into the quote context.' }
                 lastDayWorked: { type: string, format: date, description: Account-level last day worked; merged into the quote context. }
+                targetPolicyEffectiveDate: { type: string, format: date, description: 'Brief 29: target policy effective date (R-15); merged into the quote context.' }
+                requestedPolicyYears: { type: string, description: 'Brief 29: comma-separated policy years (R-25), e.g. 2022,2023,2024; merged into the quote context.' }
                 workspaceId: { type: string, description: 'Ad-hoc chat workspace (POST /workspaces) the files belong to instead of a quote; not with quoteId (400); absent or another user''s 404, expired 410.' }
               required: [file]
           application/json:
@@ -195,8 +197,13 @@ paths:
       summary: Accept, override or reject; raises the ReviewDecision event on the upload orchestration.
       description: |
         Overrides set canonical fields by lineage path (lineage extractor becomes `manual`); values the format derived from an
-        overridden field are recomputed; every change is an audit event; the document is re-validated. `promoteToFormat`
-        (or accepting a `confirm-format` item) approves a shadow format.
+        overridden field are recomputed; every change is an audit event; the document is re-validated. `overrides` are sent
+        only with `action: override`: accept or reject with overrides answers 400 `overrides-not-allowed` (brief 24; they
+        were silently dropped before). `promoteToFormat` approves a shadow format; absent, it is true on a `confirm-format`
+        item and false otherwise; an explicit false on a `confirm-format` item approves the document only and leaves the
+        format in shadow. A reject never approves a format. On a `confirm-format` item, `aliases` decides the
+        learned glossary aliases the format introduced (ADR 0019); those not listed are accepted with the format. A correction
+        of a value read through a learned alias retires that alias (`glossary.alias.retired`, linked to the override).
       parameters: [{ $ref: '#/components/parameters/documentId' }]
       requestBody:
         required: true
@@ -213,6 +220,26 @@ paths:
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+  /glossary/aliases:
+    get:
+      tags: [formats]
+      operationId: listGlossaryAliases
+      summary: Learned glossary aliases (ADR 0019) with their lifecycle and verification evidence.
+      description: |
+        A candidate is never used for resolution. It becomes active when a reviewer confirms the format that introduced it,
+        or when it has verified on 3 documents across 2 formats (configuration). A correction of a value read through it, or a
+        rejection, retires it. Active aliases resolve headers like hand aliases, after glossary.json's own.
+      parameters:
+        - { name: formatId, in: query, required: false, schema: { type: string }, description: Aliases the format introduced or verified. }
+        - { name: status, in: query, required: false, schema: { type: string, enum: [candidate, active, retired] } }
+      responses:
+        '200':
+          description: Learned aliases.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/LearnedAlias' }
   /formats:
     get:
       tags: [formats]
@@ -258,6 +285,160 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+  /formats/{formatId}/versions/{version}/unretire:
+    post:
+      tags: [formats]
+      operationId: unretireFormat
+      summary: Brief 30 item 17 — put a retired version back in matching (Engineer, Admin); audited (format.unretire). An approval or alias review never does this.
+      parameters:
+        - name: formatId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: version
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Un-retired (active).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FormatSummary' }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /escalations:
+    get:
+      tags: [escalations]
+      operationId: listEscalations
+      summary: Brief 26 (ADR 0025) — the Needs investigation queue (UWManager, Admin), most recently seen first.
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [open, new, investigating, resolved, wont-fix] }, description: 'open = new or investigating' }
+        - { name: reason, in: query, schema: { type: string } }
+        - { name: carrier, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: Escalations.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Escalation' } }
+        '403': { $ref: '#/components/responses/Error' }
+  /escalations/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [escalations]
+      operationId: getEscalation
+      summary: One escalation with its trace (identifiers and counts only).
+      responses:
+        '200':
+          description: The escalation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Escalation' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    patch:
+      tags: [escalations]
+      operationId: setEscalationStatus
+      summary: Status change with a required note (audited as escalation.status; CloudEvent lossrun.escalation.updated).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status, note]
+              properties:
+                status: { type: string, enum: [new, investigating, resolved, wont-fix] }
+                note: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Escalation' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /escalations/{id}/tuning-items:
+    post:
+      tags: [escalations]
+      operationId: createTuningItem
+      summary: Puts the case into the next tuning batch under a cause category (a)–(g) of tuning-loop.md; a new case moves to investigating.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [category, note]
+              properties:
+                category: { type: string, enum: [a, b, c, d, e, f, g], description: 'a glossary gap, b layout not expressible, c classifier miss, d scan quality, e rule too strict or loose, f source inconsistency, g tool bug' }
+                note: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  escalation: { $ref: '#/components/schemas/Escalation' }
+                  tuningItem: { $ref: '#/components/schemas/TuningItem' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /tuning-items:
+    get:
+      tags: [escalations]
+      operationId: listTuningItems
+      summary: Tuning items written from escalations (what lossrun tune reads), oldest first.
+      responses:
+        '200':
+          description: Tuning items.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/TuningItem' } }
+        '403': { $ref: '#/components/responses/Error' }
+  /documents/{documentId}/flag:
+    post:
+      tags: [escalations]
+      operationId: flagDocument
+      summary: Flag for engineering (reviewing roles) — joins or opens the manual-flag case for the document's layout; the note is the audit rationale.
+      parameters:
+        - { name: documentId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [note]
+              properties:
+                note: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        '201':
+          description: The escalation the flag joined or opened.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Escalation' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /formats/{formatId}:
     get:
       tags: [formats]
@@ -291,7 +472,7 @@ paths:
         - { $ref: '#/components/parameters/quoteId' }
         - name: view
           in: query
-          schema: { type: string, enum: [adjusted, reported], default: adjusted }
+          schema: { type: string, enum: [adjusted, reported, verified-only], default: adjusted }
           description: adjusted = current values (after overrides); reported = values before each field's first override.
       responses:
         '200':
@@ -332,7 +513,7 @@ paths:
         - { $ref: '#/components/parameters/quoteId' }
         - name: view
           in: query
-          schema: { type: string, enum: [adjusted, reported], default: adjusted }
+          schema: { type: string, enum: [adjusted, reported, verified-only], default: adjusted }
       responses:
         '200':
           description: Engine input (amounts in integer cents) and flags.
@@ -347,15 +528,32 @@ paths:
       tags: [analytics]
       operationId: getQuotePayloadV2
       summary: Quote payload v2 for the pricing engine (supersedes /documents/{documentId}/quote-payload) — features (adjusted and reported), per-period aggregates, canonical claims with flags, lineage summary, catalog version. See quote-payload.md.
-      parameters: [{ $ref: '#/components/parameters/quoteId' }]
+      description: 'Brief 24 step 3 (ADR 0024): the payload names the quote revision it reflects (quoteRevision, ETag "q-<n>"). A quote.payload command pins its URL with ?revision=<n>.'
+      parameters:
+        - { $ref: '#/components/parameters/quoteId' }
+        - name: revision
+          in: query
+          description: The quote revision a command pinned. A lower one than the current answers 409 revision-superseded; a higher one 404 no-such-revision.
+          schema: { type: integer, minimum: 0 }
+        - name: If-None-Match
+          in: header
+          description: 'ETag of a payload already held ("q-<n>"); 304 when it is the current revision.'
+          schema: { type: string }
       responses:
         '200':
           description: Payload v2.
+          headers:
+            ETag: { description: '"q-<n>", n = quoteRevision.', schema: { type: string } }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/QuotePayloadV2' }
+        '304':
+          description: The held ETag is the current revision.
+          headers:
+            ETag: { schema: { type: string } }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+        '409': { description: 'revision-superseded: a newer quote revision exists.', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
   /catalog:
     get:
       tags: [analytics]
@@ -462,6 +660,22 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+  /quotes/{quoteId}/owner:
+    post:
+      tags: [workbench]
+      operationId: setQuoteOwner
+      summary: Brief 32 item 4 — UWManager/Admin transfer the quote to an Applicant or clear its owner (null = underwriter roles only); audited as quote.owner.
+      parameters:
+        - { name: quoteId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QuoteOwnerRequest' }
+      responses:
+        '200': { description: The owner record now held. }
+        '400': { description: bad-owner (no rationale, or an empty / over-long applicantUserId). }
+        '403': { description: Not UWManager or Admin. }
   /quotes/{quoteId}/context:
     get:
       tags: [workbench]
@@ -868,6 +1082,8 @@ components:
         payrollByPeriod: { type: array, items: { $ref: '#/components/schemas/PeriodExposure' } }
         fteByPeriod: { type: array, items: { $ref: '#/components/schemas/PeriodExposure' } }
         lastDayWorked: { type: string, format: date }
+        targetPolicyEffectiveDate: { type: string, format: date }
+        requestedPolicyYears: { type: array, items: { type: integer } }
     ContextPeriod:
       type: object
       required: [policyNumber]
@@ -899,6 +1115,8 @@ components:
         fteByPeriod: { type: array, items: { $ref: '#/components/schemas/PeriodExposure' }, nullable: true }
         lastDayWorked: { type: string, format: date, nullable: true }
         workspaceId: { type: string, nullable: true, description: Set when the upload belongs to an ad-hoc chat workspace (brief 12). }
+        targetPolicyEffectiveDate: { type: string, format: date, nullable: true, description: 'Brief 29: the effective date of the policy being quoted (R-15).' }
+        requestedPolicyYears: { type: array, items: { type: integer }, nullable: true, description: 'Brief 29: policy years the submission asks for (R-25).' }
     UploadManifest:
       type: object
       required: [uploadId, status, createdAt, submission, files, items]
@@ -944,6 +1162,20 @@ components:
         claimCount: { type: integer }
         costUsd: { type: number }
         reviewKind: { type: string, enum: [document-review, confirm-format] }
+        unnormalizedValues: { type: integer, nullable: true, description: 'Brief 30 item 4: printed values the replay could not normalize; each sends the document to Review, with the field and its page or cell in the reasons.' }
+        keptRows:
+          type: array
+          nullable: true
+          description: "Brief 23 §2 (ADR 0020 amendment): rows of another line of business in this loss run, kept, not extracted. Listed and counted; never in claims, totals, metrics or the quote payload."
+          items:
+            type: object
+            required: [reason]
+            properties:
+              claimNumber: { type: string, nullable: true }
+              policyNumber: { type: string, nullable: true }
+              reason: { type: string, description: "line of business: <line> (<evidence>)" }
+              page: { type: integer, nullable: true }
+              totalIncurred: { type: number, nullable: true }
     UploadCost:
       type: object
       required: [totalUsd, llmCalls, embeddingCalls, pages, byDocument]
@@ -998,6 +1230,35 @@ components:
           description: DocumentCost (cost-tracking.md) — costUsd, llmCalls, embeddingCalls, pages, tokens, breakdown lines.
           additionalProperties: true
         reviewState: { type: string }
+        fieldStatus:
+          type: object
+          description: 'Brief 24 step 2: approved | unresolved | rejected per lineage path at this revision, derived on read (never stored) from the review state, the hard rules still failing, manual overrides and R-33 (required for quoting, rule-catalog.json quoteRules). Every lineage path plus every R-33 field the document should carry.'
+          additionalProperties: { $ref: '#/components/schemas/FieldStatus' }
+    FieldStatus:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [approved, unresolved, rejected] }
+        reason: { type: string, description: 'document-rejected | review-pending | a hard rule id still failing on the field (e.g. R-10) | R-33 (required for quoting and null) | override (a reviewer set it).' }
+    Readiness:
+      type: object
+      description: 'Brief 24 step 2: ready when at least one document counts, none waits for review and no field of a counted document is unresolved. Rejected documents never block (they are excluded).'
+      required: [ready, blockingFields, blockingFieldCount, rejectedDocuments, pendingDocuments]
+      properties:
+        ready: { type: boolean }
+        blockingFields:
+          type: array
+          description: The first 200 unresolved fields; blockingFieldCount counts them all (a sum mismatch marks a column of every claim).
+          items:
+            type: object
+            properties:
+              documentId: { type: string }
+              fieldPath: { type: string }
+              status: { type: string, enum: [unresolved] }
+              reason: { type: string }
+        blockingFieldCount: { type: integer }
+        rejectedDocuments: { type: array, items: { type: object, properties: { documentId: { type: string }, revision: { type: integer }, reason: { type: string } } } }
+        pendingDocuments: { type: array, items: { type: object, properties: { documentId: { type: string }, revision: { type: integer }, reviewState: { type: string } } } }
     RuleOutcome:
       type: object
       required: [ruleId, severity, status, message, affectedFields]
@@ -1036,7 +1297,7 @@ components:
       required: [fieldPath, newValue, rationale]
       properties:
         fieldPath: { type: string, description: 'Lineage path, e.g. policyPeriods[0].claims[1].medical.paid' }
-        newValue: { description: Any JSON value. }
+        newValue: { description: "Brief 30 item 3: typed JSON of the field's canonical type, checked before the 202 (a wrong type is 400 bad-override-value naming the path): a number for money and counts; a string for identifiers and text (a digit-only claim number stays a string); true/false for flags; 'yyyy-MM-dd' for dates; an enum's schema name; { code, codeSystem } for a coded field (on its path, or on its .code path); null clears." }
         rationale: { type: string, minLength: 1 }
     ReviewDecisionRequest:
       type: object
@@ -1046,8 +1307,65 @@ components:
         overrides:
           type: array
           items: { $ref: '#/components/schemas/FieldOverride' }
-        promoteToFormat: { type: boolean, default: false }
+        promoteToFormat: { type: boolean, nullable: true, description: "Absent: true on a confirm-format item, false otherwise. Ignored with reject (brief 24)." }
         rationale: { type: string }
+        aliases:
+          type: array
+          description: confirm-format reviews only (ADR 0019).
+          items: { $ref: '#/components/schemas/AliasDecision' }
+        formatChanges:
+          type: object
+          description: "Brief 34 A3, brief 35 Answers 2: changes to the document's format the reviewer confirms, never with reject (else 400 bad-format-change). { \"periods.fillDown\": true } answers a review whose reasons start 'policy cell blank on' and publishes a new shadow version with fill-down. { \"carrierNames.add\": \"<name as printed>\" } answers a review whose reasons start 'carrier name on the page differs from the format's' and publishes a version that knows the name, with the parent's status. Either way the document is replayed with the new version; audited as format.change."
+          properties:
+            periods.fillDown: { type: boolean, enum: [true] }
+            carrierNames.add: { type: string, maxLength: 200 }
+          additionalProperties: false
+    AliasDecision:
+      type: object
+      required: [header, canonicalField, action]
+      properties:
+        header: { type: string }
+        canonicalField: { type: string }
+        action: { type: string, enum: [accept, edit, reject] }
+        newField: { type: string, description: 'edit: the canonical field the header maps to instead.' }
+    AliasEvidence:
+      type: object
+      required: [documentId, formatRef, route, atUtc]
+      properties:
+        documentId: { type: string }
+        formatRef: { type: string }
+        route: { type: string, enum: [learn, replay] }
+        totalsTie: { type: [boolean, 'null'] }
+        atUtc: { type: string, format: date-time }
+    LearnedAlias:
+      type: object
+      required: [header, canonicalField, status, formatId, formatVersion, firstSeenDocumentId, firstSeenUtc, learnedBy, evidence]
+      properties:
+        id: { type: string }
+        header: { type: string }
+        canonicalField: { type: string }
+        status: { type: string, enum: [candidate, active, retired] }
+        carrierName: { type: string }
+        formatId: { type: string, description: The format whose verified learn introduced the alias. }
+        formatVersion: { type: string }
+        firstSeenDocumentId: { type: string }
+        firstSeenUtc: { type: string, format: date-time }
+        learnedBy:
+          type: object
+          properties: { model: { type: string }, modelVersion: { type: [string, 'null'] }, promptVersion: { type: string } }
+        confidence: { type: number }
+        totalsTie: { type: [boolean, 'null'] }
+        verificationGate: { type: [string, 'null'] }
+        evidence: { type: array, items: { $ref: '#/components/schemas/AliasEvidence' } }
+        reviewedBy: { type: [string, 'null'] }
+        activatedBy: { type: [string, 'null'] }
+        activatedUtc: { type: [string, 'null'], format: date-time }
+        activationReason: { type: [string, 'null'] }
+        retiredBy: { type: [string, 'null'] }
+        retiredUtc: { type: [string, 'null'], format: date-time }
+        retiredReason: { type: [string, 'null'] }
+        retiredAuditEventId: { type: [string, 'null'], description: 'The override that retired it: override:{documentId}@{revision}:{fieldPath}.' }
+        editedFrom: { type: [string, 'null'] }
     ReviewDecision:
       type: object
       required: [documentId, action, overrides, promoteToFormat, user, role, at]
@@ -1059,9 +1377,65 @@ components:
           items: { $ref: '#/components/schemas/FieldOverride' }
         promoteToFormat: { type: boolean }
         rationale: { type: string }
+        aliases:
+          type: array
+          items: { $ref: '#/components/schemas/AliasDecision' }
         user: { type: string }
         role: { type: string }
         at: { type: string, format: date-time }
+        decisionId: { type: string, description: 'Brief 30 item 6: generated by the API; applying the decision is idempotent on it (its outbox rows are keyed on it).' }
+        formatChanges:
+          type: object
+          nullable: true
+          description: "Brief 34 A3, brief 35: the format changes the reviewer confirmed (see ReviewDecisionRequest.formatChanges)."
+          properties:
+            periods.fillDown: { type: boolean, enum: [true] }
+            carrierNames.add: { type: string, maxLength: 200 }
+          additionalProperties: false
+    Escalation:
+      type: object
+      description: Brief 26 (ADR 0025) — one engineering case per (reasonCode, formatFingerprint), counted. Version is the optimistic-concurrency token.
+      required: [id, reasonCode, formatFingerprint, documentIds, uploadIds, firstSeen, lastSeen, count, traceSummary, status, version]
+      properties:
+        id: { type: string }
+        reasonCode: { type: string, enum: [learn-exhausted, delta-exhausted, replay-failed-active-format, unhandled-exception, too-many-segments, cost-over-limit, repeated-review, rule-dominant, review-rate-spike, repeated-reopen, manual-flag, decision-apply-failed, missing-price, decision-postcommit-failed, override-unrevertable] }
+        formatFingerprint: { type: string, description: 'fp:<identity12>:<header12>, carrier:<hash12>[/R-nn], exception:<step>:<type>, or document:<id>' }
+        formatRef: { type: string, nullable: true }
+        carrier: { type: string, nullable: true }
+        documentIds: { type: array, items: { type: string }, maxItems: 50 }
+        uploadIds: { type: array, items: { type: string }, maxItems: 50 }
+        firstSeen: { type: string, format: date-time }
+        lastSeen: { type: string, format: date-time }
+        count: { type: integer, minimum: 1 }
+        traceSummary:
+          type: object
+          description: Identifiers and counts only — never a document value (reasons have numbers and quoted text removed).
+          properties:
+            ruleIds: { type: array, items: { type: string } }
+            reasons: { type: array, items: { type: string } }
+            counts: { type: object, additionalProperties: { type: number } }
+            step: { type: string, nullable: true }
+            exceptionType: { type: string, nullable: true }
+        status: { type: string, enum: [new, investigating, resolved, wont-fix] }
+        resolutionNote: { type: string, nullable: true }
+        tuningItemRef: { type: string, nullable: true }
+        version: { type: integer }
+        updatedAt: { type: string, format: date-time }
+        updatedBy: { type: string }
+    TuningItem:
+      type: object
+      required: [id, category, escalationId, reasonCode, formatFingerprint, documentIds, note, createdAt, createdBy]
+      properties:
+        id: { type: string }
+        category: { type: string, enum: [a, b, c, d, e, f, g] }
+        escalationId: { type: string }
+        reasonCode: { type: string }
+        formatFingerprint: { type: string }
+        formatRef: { type: string, nullable: true }
+        documentIds: { type: array, items: { type: string } }
+        note: { type: string }
+        createdAt: { type: string, format: date-time }
+        createdBy: { type: string }
     FormatSummary:
       type: object
       required: [formatId, version, carrierName, fileKind, createdBy, createdAt, status]
@@ -1083,6 +1457,7 @@ components:
         carrierName: { type: string }
         insuredName: { type: string }
         valuationDate: { type: string, format: date }
+        valuationDateSource: { type: string, enum: [printed, submission], nullable: true, description: "Brief 23 Answers 2: submission when the run prints no valuation date and the submitter stated it (R-32)." }
         periods:
           type: array
           items: { $ref: '#/components/schemas/QuotePeriod' }
@@ -1114,7 +1489,7 @@ components:
       description: Canonical feature snapshot (src/LossRun.Analytics; twin src/web/packages/metrics). Money in dollars, ratios 0–1 with 6 decimals, days with 1 decimal.
       properties:
         catalogVersion: { type: string }
-        view: { type: string, enum: [adjusted, reported] }
+        view: { type: string, enum: [adjusted, reported, verified-only] }
         quoteId: { type: string, nullable: true }
         valuationDate: { type: string, format: date, nullable: true }
         scenario: { $ref: '#/components/schemas/Scenario' }
@@ -1174,7 +1549,7 @@ components:
     WhatIfRequest:
       type: object
       properties:
-        view: { type: string, enum: [adjusted, reported], default: adjusted }
+        view: { type: string, enum: [adjusted, reported, verified-only], default: adjusted }
         scenario: { $ref: '#/components/schemas/Scenario' }
         context:
           type: object
@@ -1212,22 +1587,55 @@ components:
           description: 'Engine input: context, claims (amounts in integer cents), overrides.'
           additionalProperties: true
         perClaimFlags: { type: array, items: { type: object, additionalProperties: true } }
+        readiness: { $ref: '#/components/schemas/Readiness' }
     QuotePayloadV2:
       type: object
       properties:
         payloadVersion: { type: string, enum: ['2'] }
         quoteId: { type: string }
+        quoteRevision: { type: integer, description: 'Brief 24 step 3 (ADR 0024): the quote revision (dbo.QuoteRevision) this payload reflects; 0 before the first upload completes. Also the ETag "q-<n>".' }
+        policyPeriods:
+          type: array
+          description: 'Brief 25: one row per policy period of every document of the quote (rejected and pending ones included, with excludedReason): documentId, uploadId, periodIndex, revision, policyNumber, effectiveDate, expirationDate, periodLabel, carrierName, valuationDate, valuationDateSource, detailLevel, noLossesStatement, excludedReason (rejected | pending-review | null), fieldStatus (identity fields not approved, with status and reason; their values are null).'
+          items: { type: object, additionalProperties: true }
+        featuresView: { type: string, enum: [verified-only], description: 'Brief 24 Answers 2: the payload never carries an unverified value. features (the "adjusted" key is the verified-only snapshot), periods, periodSummaries and claims leave out documents pending review (listed in excluded[] with reason pending-review) and null every unresolved field.' }
         catalogVersion: { type: string }
         valuationDate: { type: string, format: date, nullable: true }
         generatedUtc: { type: string, format: date-time }
-        documents: { type: array, items: { type: object, additionalProperties: true } }
+        documents:
+          type: array
+          description: 'One entry per document that counts (rejected documents are in excluded): documentId, uploadId, revision, carrierName, insuredName, valuationDate, formatRef, routingTier, reviewState, claimCount, granularity (claim | period | mixed; ADR 0017: period when every policy period is summary-only), absentComponents (components the document prints no column for) and fieldStatusCounts (fields per status, brief 24).'
+          items: { type: object, additionalProperties: true }
         features:
           type: object
           properties:
             adjusted: { $ref: '#/components/schemas/FeatureSnapshot' }
             reported: { $ref: '#/components/schemas/FeatureSnapshot' }
         periods: { type: array, items: { type: object, additionalProperties: true } }
-        claims: { type: array, items: { type: object, additionalProperties: true }, description: Canonical claims with id, policyNumber and flags. }
+        claims: { type: array, items: { type: object, additionalProperties: true }, description: 'Canonical claims with id, policyNumber, flags and fieldStatus (the claim fields that are not approved, by path relative to the claim). An unresolved or rejected value is null here, never the unverified extraction (brief 24 step 2).' }
+        readiness: { $ref: '#/components/schemas/Readiness' }
+        excluded:
+          type: array
+          description: Rejected documents, out of claims, features and periods; listed so the audit trail stays visible.
+          items:
+            type: object
+            properties:
+              documentId: { type: string }
+              uploadId: { type: string }
+              revision: { type: integer }
+              reason: { type: string, enum: [rejected] }
+              claimCount: { type: integer }
+        periodSummaries: { $ref: '#/components/schemas/PeriodSummaries' }
+        sourceAvailability:
+          type: array
+          description: 'Brief 19 Answers 1: per loss component a document does not print (canonical componentPresence { present: false }), the documents and the catalog metrics computed without it.'
+          items:
+            type: object
+            properties:
+              component: { type: string, enum: [indemnity, medical, expense] }
+              documents: { type: array, items: { type: string } }
+              metrics: { type: array, items: { type: string } }
+              note: { type: string }
         lineage:
           type: object
           properties:
@@ -1238,6 +1646,46 @@ components:
             formatVersions: { type: array, items: { type: string } }
             extractors: { type: object, additionalProperties: { type: integer } }
             overrides: { type: array, items: { type: object, additionalProperties: true } }
+    PeriodSummaries:
+      type: object
+      description: 'ADR 0017: summary-only policy periods (fiscal, report or policy year rows with counts and totals, no claims). They are not in claims or features; metrics computed from them are those catalog.yaml marks fromSummary: yes. Example: docs/ui/mock/quote-payload-period.json.'
+      required: [granularity, rows]
+      properties:
+        granularity: { type: string, enum: [period] }
+        rows:
+          type: array
+          items:
+            type: object
+            required: [documentId, periodIndex, lineagePath]
+            properties:
+              documentId: { type: string }
+              periodIndex: { type: integer }
+              periodKind: { type: string, nullable: true, enum: [policyTerm, fiscalYear, reportYear, accidentYear, calendarYear, null] }
+              periodLabel: { type: string, nullable: true }
+              policyNumber: { type: string, nullable: true }
+              effectiveDate: { type: string, format: date, nullable: true }
+              expirationDate: { type: string, format: date, nullable: true }
+              claimCount: { type: integer, nullable: true }
+              openCount: { type: integer, nullable: true }
+              closedCount: { type: integer, nullable: true }
+              paid: { type: number, nullable: true }
+              reserve: { type: number, nullable: true }
+              incurred: { type: number, nullable: true }
+              recoverySubrogation: { type: number, nullable: true }
+              recoveries:
+                type: object
+                nullable: true
+                properties:
+                  deductible: { type: number, nullable: true }
+                  reinsurance: { type: number, nullable: true }
+                  sif: { type: number, nullable: true }
+                  other: { type: number, nullable: true }
+              lineagePath: { type: string, description: 'Canonical path of the period subtotals; append a field (e.g. .total.incurred) to look up its lineage.' }
+        metrics:
+          type: object
+          nullable: true
+          description: 'Catalog metric name → { value, unit } or { notMeasurable }; null when the account has no summary-only period.'
+          additionalProperties: { type: object, additionalProperties: true }
     WebhookEnvelope:
       type: object
       required: [event, uploadId, occurredAt, status, documents, awaitingReview, costUsd]
@@ -1249,13 +1697,16 @@ components:
         documents: { type: integer }
         awaitingReview: { type: integer }
         costUsd: { type: number }
+        sentAt: { type: string, format: date-time, description: 'Brief 30 item 30: when this delivery was signed (inside the signed body); a receiver refuses one more than 5 minutes from its clock.' }
+        nonce: { type: string, description: 'Brief 30 item 30: unique per delivery (inside the signed body); a receiver refuses one it has already seen (409 replayed).' }
     MeView:
       type: object
       required: [userId, role, canReview]
       properties:
         userId: { type: string }
-        role: { type: string, enum: [Applicant, Underwriter, UWManager, Admin] }
-        canReview: { type: boolean }
+        role: { type: string, enum: [Applicant, Underwriter, UWManager, Admin, Engineer, QuoteSystem] }
+        canReview: { type: boolean, description: 'Decides reviews, overrides values, acts on quotes.' }
+        canRead: { type: boolean, description: 'Brief 26: reads what a reviewer reads (true for Engineer, who cannot decide).' }
     QuoteSummary:
       type: object
       required: [quoteId, documents, claims, pendingReview]
@@ -1279,6 +1730,12 @@ components:
         retiredBy: { type: string, nullable: true }
         updatedAt: { type: string, format: date-time }
         updatedBy: { type: string }
+    QuoteOwnerRequest:
+      type: object
+      required: [rationale]
+      properties:
+        rationale: { type: string, description: Why (audited). }
+        applicantUserId: { type: string, nullable: true, maxLength: 256, description: The Applicant who may attach uploads and context; null clears the owner (underwriter roles only). }
     QuoteLabelRequest:
       type: object
       required: [rationale]
@@ -1301,6 +1758,8 @@ components:
         payrollByPeriod: { type: array, items: { $ref: '#/components/schemas/PeriodExposure' }, nullable: true }
         fteByPeriod: { type: array, items: { $ref: '#/components/schemas/PeriodExposure' }, nullable: true }
         lastDayWorked: { type: string, format: date, nullable: true, description: Account-level; a claim's own lastDayWorked (when the carrier prints it) wins. }
+        targetPolicyEffectiveDate: { type: string, format: date, nullable: true, description: 'Brief 29: the effective date of the policy being quoted (R-15).' }
+        requestedPolicyYears: { type: array, items: { type: integer }, nullable: true, description: 'Brief 29: policy years the submission asks for (R-25).' }
         updatedAt: { type: string, format: date-time, nullable: true, readOnly: true }
         updatedBy: { type: string, nullable: true, readOnly: true }
     AuditTrailEntry:
@@ -1498,6 +1957,7 @@ components:
         at: { type: string, format: date-time }
         invalidCitations: { type: array, items: { type: string }, nullable: true, description: Refs the model wrote that no tool returned this turn (dropped). }
         capNote: { type: string, nullable: true, description: 'Set when a per-turn cap (6 tool calls, 12 document chunks) stopped a tool.' }
+        unverified: { type: array, items: { type: string }, nullable: true, description: 'Brief 24 step 5: names, dates or quotations in the answer that no tool returned this turn (fact guard); also a "fact-guard" entry in toolTrace.' }
     ChatConversation:
       type: object
       required: [conversationId, turns]
@@ -1574,5 +2034,5 @@ components:
         publishAttempts: { type: integer }
         lastError: { type: string, nullable: true }
         deliveredAt: { type: string, format: date-time, nullable: true }
-        deliveryStatus: { type: string, enum: [delivered, replayed, rejected], nullable: true }
+        deliveryStatus: { type: string, enum: [delivered, replayed, superseded, rejected], nullable: true, description: 'superseded: 409 stale-revision, the quote system holds a newer quoteRevision (ADR 0024); completed, not retried or dead-lettered.' }
         delivery: { type: object, nullable: true, description: The quote system's status and body. }

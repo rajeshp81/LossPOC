@@ -23,5 +23,11 @@
   <ItemGroup>
     <None Update="host.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Brief 25: the loss-information page and its recorded replay, served by the mock (no build step, no framework). -->
+    <EmbeddedResource Include="wwwroot\loss-information.html" LogicalName="LossRun.QuoteSystemMock.wwwroot.loss-information.html" />
+    <EmbeddedResource Include="wwwroot\replay.json" LogicalName="LossRun.QuoteSystemMock.wwwroot.replay.json" />
+    <EmbeddedResource Include="wwwroot\loss-information.js" LogicalName="LossRun.QuoteSystemMock.wwwroot.loss-information.js" />
+  </ItemGroup>
 
 </Project>

@@ -35,15 +35,13 @@ public class RuleCaseTests
         ["R-14"] = new(
             (d, _) =>
             {
-                d.NoLossesStatement = true;
-                d.ReportTotals = null;
-                foreach (var p in d.PolicyPeriods)
-                {
-                    p.Claims.Clear();
-                    p.Subtotals = null;
-                }
+                // ADR 0016: the statement is per policy period; the other period keeps its claim rows.
+                var p = d.PolicyPeriods[0];
+                p.NoLossesStatement = true;
+                p.Claims.Clear();
+                p.Subtotals = null;
             },
-            (d, _) => d.NoLossesStatement = true),
+            (d, _) => d.PolicyPeriods[0].NoLossesStatement = true),
         ["R-15"] = new(null, (_, c) => c.Value = c.Value with { TargetPolicyEffectiveDate = new DateOnly(2025, 3, 1) }),
         ["R-16"] = new(
             (d, _) =>
@@ -80,6 +78,46 @@ public class RuleCaseTests
             (_, c) => c.Value = c.Value with { RequestedPolicyYears = [2022, 2023] },
             (_, c) => c.Value = c.Value with { RequestedPolicyYears = [2021, 2022, 2023] }),
         ["R-26"] = new(null, (d, _) => d.PolicyPeriods[1].Subtotals!.Medical!.Paid = 700m),
+        ["R-28"] = new(null, (d, _) => d.UnattributedNoLossesStatement = true),
+        ["R-29"] = new(
+            (d, _) =>
+            {
+                d.TotalComposition = TotalComposition.IndemnityMedical;
+                foreach (var claim in d.PolicyPeriods.SelectMany(p => p.Claims))
+                {
+                    claim.Total = new MoneyTriplet((claim.Indemnity?.Paid ?? 0) + (claim.Medical?.Paid ?? 0), (claim.Indemnity?.Reserve ?? 0) + (claim.Medical?.Reserve ?? 0),
+                        (claim.Indemnity?.Incurred ?? 0) + (claim.Medical?.Incurred ?? 0));
+                }
+            },
+            (d, _) => d.TotalComposition = TotalComposition.IndemnityMedical),
+        ["R-30"] = new(null, (d, _) => d.ClaimAt(0, 0).Status = ClaimStatus.Unknown),
+        // Brief 23 Answers 1: kept rows of another line and no printed total to reconcile against.
+        ["R-31"] = new(
+            (d, _) => d.PolicyPeriods[0].KeptRows = [new Claim { ClaimNumber = "GL-1", KeptReason = "line of business: general liability" }],
+            (d, _) =>
+            {
+                d.PolicyPeriods[0].KeptRows = [new Claim { ClaimNumber = "GL-1", KeptReason = "line of business: general liability" }];
+                d.ReportTotals = null;
+                d.PolicyPeriods.ForEach(p => p.Subtotals = null);
+            }),
+        // Brief 23 Answers 2: the valuation date as stated by the submitter.
+        ["R-32"] = new((d, _) => d.ValuationDateSource = "printed", (d, _) => d.ValuationDateSource = "submission"),
+        // Brief 35 §4: the insured read as the carrier (punctuation and spacing ignored, as the c8 values printed them).
+        ["R-34"] = new(
+            (d, _) => (d.CarrierName, d.InsuredName) = ("Illustrative Comp Assurance", "Kappa Foods (synthetic)"),
+            (d, _) => (d.CarrierName, d.InsuredName) = ("Kappa Foods ( synthetic )", "Kappa Foods (synthetic)")),
+        ["R-27"] = new(
+            (d, _) =>
+            {
+                d.PolicyPeriods[0].Claims.Clear();
+                d.PolicyPeriods[0].Subtotals = null;
+                d.PolicyPeriods[0].NoLossesStatement = true;
+            },
+            (d, _) =>
+            {
+                d.PolicyPeriods[0].Claims.Clear();
+                d.PolicyPeriods[0].Subtotals = null;
+            }),
     };
 
     public static TheoryData<string> RuleIds() => [.. RuleCatalog.Embedded.Rules.Select(r => r.Id)];

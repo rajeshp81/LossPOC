@@ -19,8 +19,6 @@ resource "azapi_resource" "dts" {
   }
 
   response_export_values = ["properties.endpoint"]
-
-  depends_on = [azurerm_resource_provider_registration.durable_task]
 }
 
 resource "azapi_resource" "task_hub" {
@@ -60,19 +58,21 @@ locals {
       "AzureAI__Endpoint"                = azurerm_cognitive_account.ai.endpoint
       "ContentUnderstanding__Endpoint"   = local.cu_endpoint
       "ContentUnderstanding__ApiVersion" = var.content_understanding_api_version
-      "Models__Learn"                    = var.learn_model
+      "Models__Learn"                    = local.effective_learn_model
       "Models__Delta"                    = var.delta_model
       "Models__Embedding"                = var.embedding_model
-      "Storage__BlobEndpoint"            = azurerm_storage_account.poc.primary_blob_endpoint
-      "Sql__ConnectionString"            = "Server=tcp:${azurerm_mssql_server.poc.fully_qualified_domain_name},1433;Database=${azapi_resource.sql_database.name};Authentication=Active Directory Default;Encrypt=True;"
-      "KeyVault__Uri"                    = azurerm_key_vault.poc.vault_uri
+      # Brief 30 item 22: usage is priced by model name; this maps each deployment to its model (deployments may be named apart).
+      "Models__DeploymentModels" = join(";", [for k, d in local.model_deployments : "${k}=${d.model_name}"])
+      "Storage__BlobEndpoint"    = azurerm_storage_account.poc.primary_blob_endpoint
+      "Sql__ConnectionString"    = "Server=tcp:${azurerm_mssql_server.poc.fully_qualified_domain_name},1433;Database=${azapi_resource.sql_database.name};Authentication=Active Directory Default;Encrypt=True;"
+      "KeyVault__Uri"            = azurerm_key_vault.poc.vault_uri
       # System of record (brief 09): "sql" = Azure SQL (ledger/temporal), "blob" = the brief-07 Blob layout.
       "Records__Store" = var.records_store
       # Concurrent learn/delta activities across uploads (LearnGate entity, brief 08c; 08d Answers 1): 1 for the POC at
       # 100K TPM; production onboarding requests 300K TPM first, then 3 (docs/operations/runbook.md).
       "Learn__MaxConcurrent" = tostring(var.learn_max_concurrent)
     },
-    var.search_enabled ? {
+    local.search_on ? {
       "Search__Endpoint" = "https://${azurerm_search_service.poc[0].name}.search.windows.net"
       "Search__Index"    = var.search_index
       "Search__Region"   = azurerm_search_service.poc[0].location
@@ -111,7 +111,7 @@ resource "azurerm_function_app_flex_consumption" "poc" {
   # 07 Answers 3: demo days keep one warm instance for HTTP and one for the Durable workers (no ~15 s cold start).
   # Billed as "Always Ready Baseline" per GB-second while idle (config/azure-prices.json); off outside demo days.
   dynamic "always_ready" {
-    for_each = var.demo_mode ? ["http", "durable"] : []
+    for_each = local.demo_on ? ["http", "durable"] : [] # brief 24: never while hibernated
     content {
       name           = always_ready.value
       instance_count = 1

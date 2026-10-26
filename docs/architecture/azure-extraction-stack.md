@@ -384,3 +384,17 @@ Microsoft publishes no absolute latency numbers for DI Layout or CU document ana
 ### Gaps
 - No absolute seconds-per-page figures for DI Layout, CU analysis, or gpt-5.x on Azure were found in official docs; the search budget prevented collecting independent measurements. These must be measured in the POC.
 - Provisioned-throughput latency SLA definition and PTU minimums per model could not be fetched (onboarding page failed); only the $1.00/$1.10/$2.00 per PTU-hour prices were retrieved.
+
+## Retry layers (brief 33, ADR 0028)
+
+Each layer retries what it can recover, and the Durable layer retries only what `config/retry-policy.json` classifies as transient. The figures are from the code, or captured from the SDK defaults in brief 33 (`tools/capture-failures`).
+
+| Layer | Retries | How many | What it costs |
+|---|---|---|---|
+| Blob read-modify-write (`ObjectStore.UpdateAsync`) | 409 / 412 (ETag conflict) | up to 20 attempts | storage transactions only |
+| Azure Storage SDK pipeline (`BlobClientOptions`) | 408, 429, 5xx, network errors | 5 retries, 0.8 s exponential to 60 s (captured defaults) | storage transactions only |
+| Content Understanding client pipeline | 408, 429, 5xx on submit and on each poll; Retry-After honoured; a poll is re-sent, never the analyze | `ContentUnderstanding__MaxAttempts` (5), exponential to 60 s; Azure.Core's captured default is 3 retries from 0.8 s | a 429 is not billed; one completed analyze is |
+| EF Core on Azure SQL (`LossRunDbContext`) | serverless resume and timeouts (`SqlConnections.ResumeErrors`: 40613, -2, 258, 40197, 40501) | 8 × ≤ 15 s (Entra), 3 otherwise | none |
+| Embedding client (`AzureOpenAiEmbeddingService`) | 429 | 5 attempts, Retry-After or 2ⁿ s to 30 s | one metered call per success; the fingerprint embedding is cached per document, so a retried Route pays nothing |
+| Learn / delta model (`LearnModel`) | 429, 500, 502, 503 | 8 attempts, Retry-After or 2ⁿ s to 60 s | billed per completed call; never retried at the Durable layer |
+| Durable retry handler (`ActivityRetry.Storage`) | transient classes only (`retry-policy.json`); permanent and unknown fail at once | 3 attempts, 5 s × 2, ≤ 60 s total | ParseFile reuses stored CU results (quantity-0 `reused` rows), Route its stored embedding; every other activity is idempotent |

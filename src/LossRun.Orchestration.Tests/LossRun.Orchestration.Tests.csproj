@@ -28,6 +28,8 @@
 
   <ItemGroup>
     <None Include="..\TestShared\fixtures\*" Link="fixtures\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Brief 33: TaskFailureDetails captured by tools/capture-failures (the classifier's fixture). -->
+    <None Include="fixtures\captured-failures.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\TestShared\formats\**\*.json" Link="formats\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\LossRun.Ingestion.Tests\Recorded\*.json" Link="Recorded\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\LossRun.Learning.Tests\Specs\*.json" Link="Specs\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />

@@ -29,6 +29,10 @@ public sealed class LossRunDbContext(DbContextOptions<LossRunDbContext> options)
     public DbSet<FeatureSnapshotRow> FeatureSnapshots => Set<FeatureSnapshotRow>();
     public DbSet<QuoteContextRow> QuoteContexts => Set<QuoteContextRow>();
     public DbSet<QuoteLabelRow> QuoteLabels => Set<QuoteLabelRow>();
+    public DbSet<QuoteOwnerRow> QuoteOwners => Set<QuoteOwnerRow>();
+    public DbSet<EscalationRow> Escalations => Set<EscalationRow>();
+    public DbSet<GlossaryAliasRow> GlossaryAliases => Set<GlossaryAliasRow>();
+    public DbSet<GlossaryAliasEvidenceRow> GlossaryAliasEvidence => Set<GlossaryAliasEvidenceRow>();
     public DbSet<AuditTrailRow> AuditTrail => Set<AuditTrailRow>();
     public DbSet<WorkspaceRow> Workspaces => Set<WorkspaceRow>();
     public DbSet<ChatTurnRow> ChatTurns => Set<ChatTurnRow>();
@@ -156,6 +160,27 @@ public sealed class LossRunDbContext(DbContextOptions<LossRunDbContext> options)
             }));
             e.HasKey(x => x.QuoteId);
         });
+        b.Entity<EscalationRow>(e =>
+        {
+            e.ToTable("Escalation", t => t.IsTemporal(h =>
+            {
+                h.HasPeriodStart("ValidFromUtc");
+                h.HasPeriodEnd("ValidToUtc");
+                h.UseHistoryTable("EscalationHistory", "dbo");
+            }));
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Version).IsConcurrencyToken();
+        });
+        b.Entity<QuoteOwnerRow>(e =>
+        {
+            e.ToTable("QuoteOwner", t => t.IsTemporal(h =>
+            {
+                h.HasPeriodStart("ValidFromUtc");
+                h.HasPeriodEnd("ValidToUtc");
+                h.UseHistoryTable("QuoteOwnerHistory", "dbo");
+            }));
+            e.HasKey(x => x.QuoteId);
+        });
         b.Entity<QuoteLabelRow>(e =>
         {
             e.ToTable("QuoteLabel", t => t.IsTemporal(h =>
@@ -165,6 +190,21 @@ public sealed class LossRunDbContext(DbContextOptions<LossRunDbContext> options)
                 h.UseHistoryTable("QuoteLabelHistory", "dbo");
             }));
             e.HasKey(x => x.QuoteId);
+        });
+        b.Entity<GlossaryAliasRow>(e =>
+        {
+            e.ToTable("GlossaryAlias", t => t.IsTemporal(h =>
+            {
+                h.HasPeriodStart("ValidFromUtc");
+                h.HasPeriodEnd("ValidToUtc");
+                h.UseHistoryTable("GlossaryAliasHistory", "dbo");
+            }));
+            e.HasKey(x => x.Id);
+        });
+        b.Entity<GlossaryAliasEvidenceRow>(e =>
+        {
+            e.ToTable("GlossaryAliasEvidence");
+            e.HasKey(x => new { x.AliasId, x.DocumentId });
         });
         b.Entity<AuditTrailRow>(e => e.HasNoKey().ToView("vAuditTrail"));
         b.Entity<WorkspaceRow>(e => e.ToTable("Workspace"));

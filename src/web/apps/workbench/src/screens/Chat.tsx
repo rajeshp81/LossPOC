@@ -4,7 +4,7 @@ import * as Collapsible from "@radix-ui/react-collapsible";
 import { ChevronRight, Send, Upload, X } from "lucide-react";
 import { Citation, SheetViewer, SourceViewer, usd, type Zoom } from "@lossrun/ui";
 import { HttpError, postForm, sendJson } from "../api/client.ts";
-import { streamChatTurn } from "../api/sse.ts";
+import { askChat } from "../api/sse.ts";
 import { useDocument, useLayout, useMe, usePageImage } from "../api/queries.ts";
 import type { ChatCitation, ChatScope, ChatToolCall, ChatTurnResult, ChatWorkspace, UploadAccepted } from "../api/types.ts";
 import { Page } from "../shell/Shell.tsx";
@@ -87,7 +87,8 @@ export function ChatScreen() {
     const controller = new AbortController();
     abort.current = controller;
     try {
-      await streamChatTurn(
+      // If the stream closes before the answer (the host's ~200 s limit), askChat polls the conversation for the turn.
+      const how = await askChat(
         {
           scope: effectiveScope,
           question: q,
@@ -104,8 +105,9 @@ export function ChatScreen() {
           } else update(index, (x) => ({ ...x, error: e.data.message }));
         },
         controller.signal,
+        { knownTurnIds: thread.flatMap((x) => (x.result ? [x.result.turnId] : [])) },
       );
-      setStatus("Answer ready.");
+      setStatus(how === "timeout" ? "The answer failed." : "Answer ready.");
     } catch (err) {
       if (controller.signal.aborted) return;
       const message = err instanceof HttpError ? err.message : "The assistant could not answer; try again.";

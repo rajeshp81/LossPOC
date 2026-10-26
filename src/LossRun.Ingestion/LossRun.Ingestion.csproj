@@ -26,4 +26,7 @@
     <EmbeddedResource Include="..\..\config\azure-prices.json" LogicalName="LossRun.Config.azure-prices.json" Link="Config\azure-prices.json" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="LossRun.Ingestion.Tests" />
+  </ItemGroup>
 </Project>

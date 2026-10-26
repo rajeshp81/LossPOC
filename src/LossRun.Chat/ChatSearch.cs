@@ -42,6 +42,28 @@ public sealed record ChatChunk
 
     /// <summary>Workspace chunks only: when the cleanup timer removes them.</summary>
     public DateTimeOffset? ExpiresAt { get; init; }
+
+    /// <summary>Brief 30 item 8: <see cref="ChatReviewStatus.Rejected"/> or <see cref="ChatReviewStatus.Superseded"/> for a loss run the
+    /// reviewer set aside; null for every other chunk. Out of the search scope unless history is asked for.</summary>
+    public string? ReviewStatus { get; init; }
+}
+
+/// <summary>Brief 30 item 8: the review states that take a document's pages out of chat answers.</summary>
+public static class ChatReviewStatus
+{
+    public const string Rejected = "rejected";
+
+    /// <summary>Brief 32 item 7: a reopened document; its values are under review again. Out of the default scope until it is decided.</summary>
+    public const string Superseded = "superseded";
+
+    /// <summary>Brief 32 item 7: a decided (accepted or overridden) document; written back when a reopened one is decided again. In scope.</summary>
+    public const string Approved = "approved";
+
+    /// <summary>The status a document's chunks carry, from its manifest item and its result's review state.</summary>
+    public static string? Of(string itemStatus, string? reviewState) => itemStatus == ItemStatuses.Rejected || reviewState == ReviewActions.Reject ? Rejected
+        : reviewState == ReviewStates.Reopened ? Superseded
+        : reviewState is ReviewActions.Accept or ReviewActions.Override ? Approved
+        : null;
 }
 
 public sealed record SearchHit(ChatChunk Chunk, double Score);
@@ -57,7 +79,7 @@ public interface IChatSearch
     Task<IReadOnlyList<string>> WorkspaceChunkIdsAsync(string workspaceId, CancellationToken cancellationToken = default);
 
     /// <summary>Hybrid search inside the scope: BM25 on <paramref name="text"/>, k-NN on <paramref name="vector"/>, semantic re-rank.</summary>
-    Task<IReadOnlyList<SearchHit>> SearchAsync(ChatScope scope, string text, float[]? vector, int top, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<SearchHit>> SearchAsync(ChatScope scope, string text, float[]? vector, int top, CancellationToken cancellationToken = default, bool includeRejected = false);
 }
 
 /// <summary>
@@ -65,7 +87,9 @@ public interface IChatSearch
 /// semantic ranker, with the scope's OData filter on every request. The index definition is embedded from
 /// infra/search/lossrun-docs.index.json and created by <see cref="EnsureIndexAsync"/> (`lossrun chat init-index`).
 /// </summary>
-public sealed class AzureSearchChatSearch(Uri endpoint, string index, TokenCredential credential, HttpClient? http = null) : IChatSearch
+/// <param name="reviewStatusFilter">Brief 31 item 5 (<c>Chat__ReviewStatusFilter</c>, default true): push the review-status filter into the index and select the
+/// field back. Off only for a deploy that ran before the index gained <c>reviewStatus</c>; the tools' store-side post-filter still leaves out rejected documents.</param>
+public sealed class AzureSearchChatSearch(Uri endpoint, string index, TokenCredential credential, HttpClient? http = null, bool reviewStatusFilter = true) : IChatSearch
 {
     public const string ApiVersion = "2025-09-01";
     private static readonly string[] Scopes = ["https://search.azure.com/.default"];
@@ -136,13 +160,14 @@ public sealed class AzureSearchChatSearch(Uri endpoint, string index, TokenCrede
         return [.. JsonNode.Parse(text)!["value"]!.AsArray().Select(v => v!["chunkId"]!.GetValue<string>())];
     }
 
-    public async Task<IReadOnlyList<SearchHit>> SearchAsync(ChatScope scope, string text, float[]? vector, int top, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<SearchHit>> SearchAsync(ChatScope scope, string text, float[]? vector, int top, CancellationToken cancellationToken = default,
+        bool includeRejected = false)
     {
         var body = new JsonObject
         {
             ["search"] = string.IsNullOrWhiteSpace(text) ? "*" : text,
-            ["filter"] = scope.ODataFilter(),
-            ["select"] = string.Join(",", Fields),
+            ["filter"] = scope.ODataFilter(includeRejected || !reviewStatusFilter),
+            ["select"] = string.Join(",", reviewStatusFilter ? [.. Fields, "reviewStatus"] : Fields),
             ["top"] = top,
         };
         if (!string.IsNullOrWhiteSpace(text))
@@ -243,8 +268,9 @@ public sealed class InMemoryChatSearch : IChatSearch
         }
     }
 
-    public Task<IReadOnlyList<SearchHit>> SearchAsync(ChatScope scope, string text, float[]? vector, int top, CancellationToken cancellationToken = default) =>
-        Task.FromResult(Rank(Chunks.Where(scope.Admits), text, vector, top));
+    public Task<IReadOnlyList<SearchHit>> SearchAsync(ChatScope scope, string text, float[]? vector, int top, CancellationToken cancellationToken = default,
+        bool includeRejected = false) =>
+        Task.FromResult(Rank(Chunks.Where(c => scope.Admits(c, includeRejected)), text, vector, top));
 
     /// <summary>Ranking shared with test doubles that skip the filter (to prove the tools' post-filter).</summary>
     public static IReadOnlyList<SearchHit> Rank(IEnumerable<ChatChunk> chunks, string text, float[]? vector, int top)

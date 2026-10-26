@@ -61,6 +61,7 @@ Values are compared after normalization by `CanonicalComparer` (`comparator.md`)
 
 **Claim alignment.**
 - Truth claims are matched to extracted claims on the normalized claim number.
+- On a keyed archive (blind run), alignment keys on carrier, policy number, claim number and date of injury. The carrier part is compared after corporate-suffix normalization (`CarrierNames.Normalize`, brief 35 Answers 1; `docs/operations/blind-run.md` §7).
 - When the claim number is missing or unreadable, they are matched on DOI + claimant name. Each extracted claim matches at most once.
 - An unmatched truth claim scores every one of its fields as **missing**.
 - An extracted claim with no truth counterpart counts toward predicted claims (precision of rows), not toward field accuracy.
@@ -170,6 +171,18 @@ From `evaluation-and-wc-domain.md` §A2 (Inferences). The scorer prints a pass/f
 
 ## 8. Reproducibility
 
-- **Synthetic corpus.** `lossrun eval generate --seed <n>` (generator version in the manifest) is deterministic: same seed, same files and truth.
+- **Synthetic corpus.** `lossrun eval generate --seed <n>` (generator version in the manifest) is deterministic: same seed, same files and truth. There is one exception: the password-locked PDFs get a random encryption salt on every generation, so their bytes differ while their content stays the same. Corpus v4 (`--v4`, generator 0.5.0) is the v3 plan followed by the construct carriers c6–c9; v3 regenerates with the same seed and no flag.
 - **Runs.** `lossrun eval run` writes every document's result, graph and learned spec. `eval score` is a pure function of corpus + results.
 - **Regression.** Re-scoring an old run with a new scorer version is a regression check. Re-running is a new run.
+- **All-fields study (brief 31).** Every corpus result folder is scored with `lossrun eval score --all-fields`, which also writes `studies/all-fields.md`.
+  - The study counts every field the scorer compares on delivered documents (every field the layout prints, per the truth's `printed` list), not only the deck table's key fields.
+  - It lists every wrong delivered value with its document, row, expected and delivered value.
+  - **On a synthetic corpus it must be 0 wrong.** Any row is a defect in the extraction, the scorer or the truth, and is fixed or explained in the run's README before the deck table is used.
+  - It is the comparison that found brief 30's 6,036 generator rows (`codeSystem: "WCIO"`), which the key-field deck table could not see.
+- **Glossary ablation (brief 21, ADR 0019).** `LOSSRUN_GLOSSARY_ABLATE=<file>` removes hand aliases (one `field|header` per line) from the seed glossary for an experiment: are they re-learned through the loop? `run.json` records the list as `glossaryAblation`, and the learned aliases at the end of the run as `learnedAliasesAtEnd`. It is never set in a deployment, and a run with it set is not a deck-table run.
+- **"The deck table reproduces"** (brief 19 Answers 4) means:
+  - every deck-table row with n ≥ 5 documents reproduces within its 95 % confidence interval: delivered key-field accuracy, review rate and pre-fill accuracy each fall inside the committed row's interval, and the commitment verdict is unchanged;
+  - no delivered value is wrong that was right before, and the source-inconsistent guardrail and the classification precision / recall do not drop;
+  - learn calls per document are reported, not compared, because model calls vary from run to run;
+  - **the first-seen stratum is reported from the five-trial study** (`eval study first-seen --trials 5`), never from the single first-seen document of a run. That n = 1 cell is shown as an insufficient sample and is not part of the check.
+  - **any single-document first-seen cell is reported the same way** (brief 20 Answers 2). Use `eval study first-seen --doc <id> --trials 5 --concurrency 1`: five fresh learns of that document from an empty registry. Report it as a deck-table row, with the study's "why reviewed" column naming what blocked each reviewed trial's best attempt (hard rule ids, missing fields, the first issue). A trial that failed for an infrastructure reason, such as a 429 throttle, is listed and not counted. Learn variance is reported as a finding with its failure modes, never as a single run's pass or fail.

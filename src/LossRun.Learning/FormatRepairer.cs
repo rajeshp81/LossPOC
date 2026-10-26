@@ -13,9 +13,12 @@ namespace LossRun.Learning;
 /// </summary>
 public sealed class FormatRepairer(ILearnModel model, FormatLearner learner, LearnOptions options)
 {
+    /// <param name="exemplars">Brief 30 item 19: the format's last accepted documents (at most <see cref="LearnGate.Exemplars"/> are used). The repair must
+    /// verify on each of them too; one that it breaks rejects the delta, and the escalated learn verifies on them as well.</param>
     public async Task<LearnOutcome> RepairAsync(DocumentGraph graph, CarrierFormat spec, IReadOnlyList<string> unmapped, string runId, SubmissionContext? submission = null,
-        byte[]? sourcePdf = null, CancellationToken cancellationToken = default)
+        byte[]? sourcePdf = null, CancellationToken cancellationToken = default, IReadOnlyList<DocumentGraph>? exemplars = null)
     {
+        exemplars = [.. (exemplars ?? []).Where(e => e.DocumentId != graph.DocumentId).Take(LearnGate.Default.Exemplars)];
         var stopwatch = Stopwatch.StartNew();
         var glossary = await learner.LearnedGlossaryAsync(cancellationToken).ConfigureAwait(false);
         var response = await model.CompleteAsync(new ModelRequest("delta", options.DeltaDeployment, options.DeltaModelVersion, PromptBuilder.StaticPrefix,
@@ -38,7 +41,23 @@ public sealed class FormatRepairer(ILearnModel model, FormatLearner learner, Lea
         }
 
         attempts.Add(new LearnAttempt("delta", 1, candidate, verification, error, response));
+        string? broken = null;
         if (candidate is not null && verification!.Clean(options.SpreadsheetMinRequiredCoverage))
+        {
+            foreach (var exemplar in exemplars)
+            {
+                // The exemplar's values must still read right: no hard failure, no issue, nothing required lost, printed totals not contradicted.
+                // A header it prints that the new version no longer maps is expected (a renamed column: the new version reads the new name).
+                var check = SpecVerifier.Verify(exemplar, candidate, null, glossary);
+                if (check.HardFailures.Count > 0 || check.Issues.Count > 0 || check.MissingRequired.Count > 0 || check.TotalsTie == false || check.Replay.Stats.ClaimRows == 0)
+                {
+                    broken = $"breaks exemplar {exemplar.DocumentId} (an accepted document of {spec.FormatId}): {check.Summary}";
+                    break;
+                }
+            }
+        }
+
+        if (candidate is not null && broken is null && verification!.Clean(options.SpreadsheetMinRequiredCoverage))
         {
             var published = await learner.PublishAsync(candidate, graph, "delta", spec, attempts, false, glossary, cancellationToken).ConfigureAwait(false);
             verification = SpecVerifier.Verify(graph, published, submission, glossary);
@@ -47,14 +66,17 @@ public sealed class FormatRepairer(ILearnModel model, FormatLearner learner, Lea
 
         // Escalate once to the full learn loop with the old spec as prior — never from a low-resolution scan (08b Answers 5:
         // the 08c run escalated a 150 dpi fax's failed delta to a 5-call learn).
-        var reason = $"delta repair for {string.Join(", ", unmapped)} did not verify ({verification?.Summary ?? error})";
+        var reason = broken is not null
+            ? $"delta repair for {string.Join(", ", unmapped)} verified on {graph.DocumentId} but {broken}"
+            : $"delta repair for {string.Join(", ", unmapped)} did not verify ({verification?.Summary ?? error})";
         if (FormatRouter.IsLowResolutionScan(graph))
         {
             return FormatLearner.Outcome(false, null, verification, attempts,
                 [$"delta failed: {reason}; {graph.SourceFile.ScanDpi} dpi scan is not learned from → review with pre-fill"], stopwatch.Elapsed);
         }
 
-        var learned = await learner.LearnAsync(new LearnRequest(graph, runId, submission, spec, reason, sourcePdf), cancellationToken).ConfigureAwait(false);
+        var learned = await learner.LearnAsync(new LearnRequest(graph, runId, submission, spec, reason, sourcePdf, exemplars.Count > 0 ? exemplars : null), cancellationToken)
+            .ConfigureAwait(false);
         attempts.AddRange(learned.Attempts);
         return FormatLearner.Outcome(learned.Published, learned.Spec, learned.Verification, attempts, [$"delta failed → escalated to learn: {reason}", .. learned.Reasons],
             stopwatch.Elapsed);

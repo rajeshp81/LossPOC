@@ -26,6 +26,7 @@ The basis is research A2 (`evaluation-and-wc-domain.md`). RealDocBench compares 
 | `FreeText` (descriptions, coded-value text) | Same as `ShortText` | Normalized Levenshtein similarity `1 − LD / max(|a|,|b|)` ≥ **0.92** (`ComparerOptions.FreeTextThreshold`) |
 
 ## What is *not* in the comparator
+- **Period alignment (brief 18):** periods are aligned by policy number; a period without one (a summary-only run's fiscal or report year, ADR 0017) aligns by its printed `periodLabel`, then by effective date. `noLossesStatement` (ADR 0016) compares as a boolean and `subtotals.recoveries.*` as currency.
 - **Format-specific normalizers belong to the carrier format** (`CarrierFormat.columnMap[].normalizer`, the preprocessing work and the format-registry work), not the comparator. Examples: splitting TJC's `ClaimNo/Sts` `-C`/`-O` suffix, splitting a "Policy Period" range into effective/expiration dates, routing parenthesized recoveries into `recoverySubrogation`.
 - **WCIO mapping of free text** (e.g. "pulled back" → Nature 52) is scored separately from extraction (research B2 Inferences). The "truth" for free text is a judgment call, so mapping accuracy gets its own metric with an NOC/unmapped bucket.
 - **Table/record alignment** (pairing gold rows with extracted rows) is part of the evaluation harness (`docs/evaluation/scoring-protocol.md`). It keys on normalized claim number, falling back to DOI plus claimant, in the manner of ParseBench's TableRecordMatch.

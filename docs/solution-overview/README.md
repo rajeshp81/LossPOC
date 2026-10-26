@@ -4,6 +4,7 @@
 |---|---|
 | `lossrun-architecture.pdf` | Page 1: the architecture diagram with each component's role. Page 2: Azure services, POC deployment vs the recommended organisation setup. Pages 3–5: why each service is required and what was considered instead. Editable diagram: `docs/architecture/diagrams/lossrun-architecture.drawio` |
 | `next-steps-sandbox.pdf` (source `next-steps-sandbox.md`) | How the POC moves into the organisation's sandbox and how accuracy is measured on historical documents |
+| `sandbox-deployment-request.pdf` (source `sandbox-deployment-request.md`) | For the cloud architect: where the Terraform is, what it creates, what the subscription must provide (roles, state, providers, quota, Entra, two subscription-wide decisions), who runs it |
 | `azure-services-table.md` | The services table in markdown, for the wiki |
 | `../architecture/architecture-overview.md` | The same architecture with the production topology and the open items that need the organisation |
 | `../poc-plan/closeout/` | Governance pack (9 artefacts), acceptance table, sealed-set protocol |

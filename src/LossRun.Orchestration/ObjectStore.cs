@@ -252,6 +252,11 @@ public static class StorePaths
     public static string Overrides(string documentId) => $"overrides/{documentId}.jsonl";
     public static string QuoteContext(string quoteId) => $"quotes/{Safe(quoteId)}/context.json";
     public static string QuoteLabel(string quoteId) => $"quotes/{Safe(quoteId)}/label.json";
+
+    public static string QuoteOwner(string quoteId) => $"quotes/{Safe(quoteId)}/owner.json";
+
+    /// <summary>Brief 30 item 19: the format's last accepted documents (their graphs stay under their upload), newest first.</summary>
+    public static string FormatExemplars(string formatId) => $"formats/{Safe(formatId)}/exemplars.json";
     public static string Workspace(string workspaceId) => $"workspaces/{Safe(workspaceId)}.json";
     public static string Outbox(string id) => $"outbox/{Safe(id)}.json";
     public static string ChatConversation(string conversationId) => $"chat/{Safe(conversationId)}.jsonl";

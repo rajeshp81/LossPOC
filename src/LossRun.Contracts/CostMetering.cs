@@ -18,6 +18,7 @@ namespace LossRun.Contracts;
 /// <param name="TimestampUtc">When the call completed.</param>
 /// <param name="CorrelationId">Request/operation id from the service response, for reconciliation.</param>
 /// <param name="ModelVersion">Model version behind the deployment (configuration; the API returns only the deployment name).</param>
+/// <param name="ModelName">Brief 30 item 22: the model behind <paramref name="ModelOrAnalyzer"/> when the deployment is named apart from it; prices match on it.</param>
 public sealed record UsageEvent(
     string DocumentId,
     string RunId,
@@ -31,7 +32,8 @@ public sealed record UsageEvent(
     string Region,
     DateTimeOffset TimestampUtc,
     string? CorrelationId,
-    string? ModelVersion = null);
+    string? ModelVersion = null,
+    string? ModelName = null);
 
 /// <summary>Records usage events. Implementations persist append-only (ledger) rows; see cost-tracking.md §6.</summary>
 public interface ICostMeter

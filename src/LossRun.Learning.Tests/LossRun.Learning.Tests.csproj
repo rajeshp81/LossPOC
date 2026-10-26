@@ -29,6 +29,7 @@
   <ItemGroup>
     <None Include="..\TestShared\fixtures\*" Link="fixtures\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\TestShared\formats\**\*.json" Link="formats\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\TestShared\constructs\*.json" Link="constructs\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\LossRun.Ingestion.Tests\Recorded\*.json" Link="Recorded\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\docs\evaluation\carrier-format.schema.json" Link="schema\carrier-format.schema.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Specs\*.json" CopyToOutputDirectory="PreserveNewest" />

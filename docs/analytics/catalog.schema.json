@@ -40,13 +40,14 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "label", "description", "type", "unit", "expr", "nulls", "inputs", "valuation", "tolerance", "owner"],
+        "required": ["name", "label", "description", "type", "unit", "fromSummary", "expr", "nulls", "inputs", "valuation", "tolerance", "owner"],
         "properties": {
           "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
           "label": { "type": "string" },
           "description": { "type": "string" },
           "type": { "enum": ["simple", "ratio", "derived", "cumulative"] },
           "unit": { "enum": ["count", "money", "ratio", "rate", "days"] },
+          "fromSummary": { "enum": ["yes", "no"], "description": "ADR 0017: computable from the period rows of a summary-only loss run (LossRun.Analytics.PeriodSummaries)." },
           "expr": { "type": "string" },
           "agg": { "enum": ["count", "sum", "median", "percentile", "average"] },
           "numerator": { "type": "string" },

@@ -32,7 +32,8 @@ public sealed class HttpApi(LossRunRuntime runtime, IAuthenticator authenticator
 
         List<UploadFile> files;
         string? quoteId, carrierHint, workspaceId = null;
-        DateOnly? valuationDate = null, lastDayWorked = null;
+        DateOnly? valuationDate = null, lastDayWorked = null, targetEffective = null;
+        List<int>? requestedYears = null;
         List<ContextPeriod>? policyPeriods = null;
         List<PeriodExposure>? payroll = null, fte = null;
         if (req.HasFormContentType)
@@ -96,6 +97,27 @@ public sealed class HttpApi(LossRunRuntime runtime, IAuthenticator authenticator
                 return Json(ApiResult.Error(400, "bad-exposure", "payrollByPeriod / fteByPeriod must be JSON arrays of { effectiveDate, amount, policyNumber? }."));
             }
 
+            if (form["targetPolicyEffectiveDate"].FirstOrDefault() is { Length: > 0 } tpe)
+            {
+                if (!DateOnly.TryParseExact(tpe, "yyyy-MM-dd", out var parsed))
+                {
+                    return Json(ApiResult.Error(400, "bad-target-effective-date", "targetPolicyEffectiveDate must be yyyy-MM-dd."));
+                }
+
+                targetEffective = parsed;
+            }
+
+            if (form["requestedPolicyYears"].FirstOrDefault() is { Length: > 0 } rpy)
+            {
+                var parts = rpy.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (parts.Any(y => !int.TryParse(y, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _)))
+                {
+                    return Json(ApiResult.Error(400, "bad-requested-years", "requestedPolicyYears is a comma-separated list of years, e.g. 2021,2022,2023."));
+                }
+
+                requestedYears = [.. parts.Select(y => int.Parse(y, System.Globalization.CultureInfo.InvariantCulture))];
+            }
+
             if (form["lastDayWorked"].FirstOrDefault() is { Length: > 0 } ldw)
             {
                 if (!DateOnly.TryParseExact(ldw, "yyyy-MM-dd", out var parsed))
@@ -119,21 +141,29 @@ public sealed class HttpApi(LossRunRuntime runtime, IAuthenticator authenticator
             files = [];
             foreach (var f in body.Files)
             {
-                if (!Uri.TryCreate(f.BlobUrl, UriKind.Absolute, out var uri) || uri.Host != account)
+                // Brief 30 item 2: the uploads container and the caller's own prefix only (never ledger digests, extractions or another caller's files).
+                var (path, refused) = await Api(client).ResolveBlobReferenceAsync(caller, f.BlobUrl, account, req.HttpContext.RequestAborted);
+                if (refused is not null)
                 {
-                    return Json(ApiResult.Error(400, "foreign-blob", $"blobUrl must point at {account}."));
+                    return Json(refused);
                 }
 
-                var download = await new BlobClient(new Uri(uri.GetLeftPart(UriPartial.Path)), AzureCredentials.Default()).DownloadContentAsync(req.HttpContext.RequestAborted);
-                files.Add(new UploadFile(Path.GetFileName(f.FileName), download.Value.Content.ToArray()));
+                var content = await runtime.Store.GetAsync(Containers.Uploads, path!, req.HttpContext.RequestAborted);
+                if (content is null)
+                {
+                    return Json(ApiResult.Error(400, "blob-not-found", $"No blob at {Containers.Uploads}/{path}."));
+                }
+
+                files.Add(new UploadFile(Path.GetFileName(f.FileName), content.ToArray()));
             }
 
             (quoteId, carrierHint, valuationDate, policyPeriods) = (body.QuoteId, body.CarrierHint, body.ValuationDate, body.PolicyPeriods);
             (payroll, fte, lastDayWorked) = (body.PayrollByPeriod, body.FteByPeriod, body.LastDayWorked);
+            (targetEffective, requestedYears) = (body.TargetPolicyEffectiveDate, body.RequestedPolicyYears);
         }
 
         var result = await Api(client).CreateUploadAsync(caller, files, quoteId, carrierHint, req.Headers["Idempotency-Key"].FirstOrDefault(), req.HttpContext.RequestAborted,
-            valuationDate, policyPeriods, payroll, fte, lastDayWorked, workspaceId);
+            valuationDate, policyPeriods, payroll, fte, lastDayWorked, workspaceId, targetEffective, requestedYears);
         if (result.Body is UploadAccepted accepted)
         {
             Activity.Current?.SetTag("uploadId", accepted.UploadId);
@@ -272,8 +302,23 @@ public sealed class HttpApi(LossRunRuntime runtime, IAuthenticator authenticator
 
     [Function("GetQuotePayloadV2")]
     public async Task<IActionResult> GetQuotePayloadV2([HttpTrigger(AuthorizationLevel.Anonymous, "get", Route = "quotes/{quoteId}/quote-payload")] HttpRequest req,
-        string quoteId) =>
-        await AuthAsync(req) is { } caller ? Json(await new QuoteAnalytics(runtime).QuotePayloadAsync(caller, quoteId, req.HttpContext.RequestAborted)) : Unauthorized();
+        string quoteId)
+    {
+        if (await AuthAsync(req) is not { } caller)
+        {
+            return Unauthorized();
+        }
+
+        // Brief 24 step 3: ?revision= (a command's pinned URL) and If-None-Match against ETag "q-<n>".
+        int? revision = int.TryParse(req.Query["revision"].FirstOrDefault(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var r) ? r : null;
+        var result = await new QuoteAnalytics(runtime).QuotePayloadAsync(caller, quoteId, req.HttpContext.RequestAborted, revision, req.Headers.IfNoneMatch.FirstOrDefault());
+        foreach (var (name, value) in result.Headers ?? new Dictionary<string, string>())
+        {
+            req.HttpContext.Response.Headers[name] = value;
+        }
+
+        return result.Status == 304 ? new StatusCodeResult(304) : Json(result);
+    }
 
     [Function("GetCatalog")]
     public async Task<IActionResult> GetCatalog([HttpTrigger(AuthorizationLevel.Anonymous, "get", Route = "catalog")] HttpRequest req) =>
@@ -301,16 +346,23 @@ public sealed class HttpApi(LossRunRuntime runtime, IAuthenticator authenticator
             : Json(await Api(client).DecideAsync(caller, documentId, body, req.HttpContext.RequestAborted));
     }
 
+    [Function("ListGlossaryAliases")]
+    public async Task<IActionResult> ListGlossaryAliases([HttpTrigger(AuthorizationLevel.Anonymous, "get", Route = "glossary/aliases")] HttpRequest req,
+        [DurableClient] DurableTaskClient client) =>
+        await AuthAsync(req) is { } caller
+            ? Json(await Api(client).ListAliasesAsync(caller, req.Query["formatId"].FirstOrDefault(), req.Query["status"].FirstOrDefault(), req.HttpContext.RequestAborted))
+            : Unauthorized();
+
     [Function("ListFormats")]
     public async Task<IActionResult> ListFormats([HttpTrigger(AuthorizationLevel.Anonymous, "get", Route = "formats")] HttpRequest req,
         [DurableClient] DurableTaskClient client) =>
-        await AuthAsync(req) is not null ? Json(await Api(client).ListFormatsAsync(req.HttpContext.RequestAborted)) : Unauthorized();
+        await AuthAsync(req) is { } caller ? Json(await Api(client).ListFormatsAsync(caller, req.HttpContext.RequestAborted)) : Unauthorized();
 
     [Function("GetFormat")]
     public async Task<IActionResult> GetFormat([HttpTrigger(AuthorizationLevel.Anonymous, "get", Route = "formats/{formatId}")] HttpRequest req,
         [DurableClient] DurableTaskClient client, string formatId) =>
-        await AuthAsync(req) is not null
-            ? Json(await Api(client).GetFormatAsync(formatId, int.TryParse(req.Query["version"].FirstOrDefault(), out var v) ? v : null, req.HttpContext.RequestAborted))
+        await AuthAsync(req) is { } caller
+            ? Json(await Api(client).GetFormatAsync(caller, formatId, int.TryParse(req.Query["version"].FirstOrDefault(), out var v) ? v : null, req.HttpContext.RequestAborted))
             : Unauthorized();
 
     /// <summary>Pre-bake-off reset of the learned format set (Admin; body { reason, dryRun }).</summary>
@@ -341,6 +393,20 @@ public sealed class HttpApi(LossRunRuntime runtime, IAuthenticator authenticator
         var body = await JsonSerializer.DeserializeAsync<JsonElement>(req.Body, CanonicalJson.Options, req.HttpContext.RequestAborted);
         var reason = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("reason", out var r) ? r.GetString() : null;
         return Json(await Api(client).RetireFormatAsync(caller, formatId, version, reason, req.HttpContext.RequestAborted));
+    }
+
+    [Function("UnretireFormat")]
+    public async Task<IActionResult> UnretireFormat([HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "formats/{formatId}/versions/{version:int}/unretire")] HttpRequest req,
+        [DurableClient] DurableTaskClient client, string formatId, int version)
+    {
+        if (await AuthAsync(req) is not { } caller)
+        {
+            return Unauthorized();
+        }
+
+        var body = await JsonSerializer.DeserializeAsync<JsonElement>(req.Body, CanonicalJson.Options, req.HttpContext.RequestAborted);
+        var reason = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("reason", out var r) ? r.GetString() : null;
+        return Json(await Api(client).UnretireFormatAsync(caller, formatId, version, reason, req.HttpContext.RequestAborted));
     }
 
     // ---------------------------------------------------------------- UI workbench (brief 11)
@@ -376,6 +442,29 @@ public sealed class HttpApi(LossRunRuntime runtime, IAuthenticator authenticator
         return body is null
             ? Json(ApiResult.Error(400, "bad-label", "Send { rationale, displayName?, retired? }."))
             : Json(await Workbench.PatchQuoteAsync(caller, quoteId, body, req.HttpContext.RequestAborted));
+    }
+
+    [Function("QuoteOwner")]
+    public async Task<IActionResult> QuoteOwner([HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "quotes/{quoteId}/owner")] HttpRequest req, string quoteId)
+    {
+        if (await AuthAsync(req) is not { } caller)
+        {
+            return Unauthorized();
+        }
+
+        QuoteOwnerRequest? body;
+        try
+        {
+            body = await JsonSerializer.DeserializeAsync<QuoteOwnerRequest>(req.Body, CanonicalJson.Options, req.HttpContext.RequestAborted);
+        }
+        catch (JsonException)
+        {
+            body = null;
+        }
+
+        return body is null
+            ? Json(ApiResult.Error(400, "bad-owner", "Send { rationale, applicantUserId? }."))
+            : Json(await Workbench.SetQuoteOwnerAsync(caller, quoteId, body, req.HttpContext.RequestAborted)); // brief 32 item 4
     }
 
     [Function("QuoteContext")]
@@ -536,7 +625,8 @@ public sealed class HttpApi(LossRunRuntime runtime, IAuthenticator authenticator
         : new JsonResult(result.Body, CanonicalJson.Options) { StatusCode = result.Status };
 
     private sealed record BlobUploadRequest(List<BlobFile>? Files, string? QuoteId, string? CarrierHint, DateOnly? ValuationDate, List<ContextPeriod>? PolicyPeriods,
-        List<PeriodExposure>? PayrollByPeriod = null, List<PeriodExposure>? FteByPeriod = null, DateOnly? LastDayWorked = null);
+        List<PeriodExposure>? PayrollByPeriod = null, List<PeriodExposure>? FteByPeriod = null, DateOnly? LastDayWorked = null, DateOnly? TargetPolicyEffectiveDate = null,
+        List<int>? RequestedPolicyYears = null);
 
     private sealed record BlobFile(string FileName, string BlobUrl);
 }

@@ -30,6 +30,7 @@
     <None Include="..\TestShared\formats\**\*.json" Link="formats\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <!-- Graphs from the brief 08 evaluation run (synthetic corpus): scans whose fingerprint missed (08b recovery tests). -->
     <None Include="..\TestShared\graphs\*.json" Link="graphs\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\TestShared\constructs\*.json" Link="constructs\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\LossRun.Ingestion.Tests\Recorded\*.json" Link="Recorded\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\docs\evaluation\carrier-format.schema.json" Link="schema\carrier-format.schema.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

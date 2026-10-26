@@ -1,23 +1,27 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link } from "@tanstack/react-router";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useForm, useFieldArray } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip as RTooltip, XAxis, YAxis } from "recharts";
-import { CircleAlert, FileDown, Plus, Send, Trash2, UserPlus, X } from "lucide-react";
+import { CircleAlert, CircleCheck, FileDown, Plus, Send, Trash2, UserPlus, X } from "lucide-react";
 import { BASELINE_CONTROLS, KpiStrip, ScenarioPanel, StateMessage, count, isBaselineControls, metricValue, proseDate, usd, usdCompact, type Kpi, type ScenarioControls } from "@lossrun/ui";
 import type { AnalyticsClaim, Catalog, FeatureSnapshot, MetricResult } from "@lossrun/metrics";
 import codeSets from "@docs/evaluation/code-sets.json";
-import { downloadMemo, useAssignFollowUp, useCatalogText, useClaimsPayload, useFollowUps, usePushFlags, usePutContext, useQuoteContext, useQuotePayload, useQuotes } from "../api/queries.ts";
+import { downloadMemo, useAssignFollowUp, useMe, useCatalogText, useClaimsPayload, useFollowUps, usePushFlags, usePutContext, useQuoteContext, useQuotePayload, useQuotes } from "../api/queries.ts";
+import type { QuoteReadiness } from "../api/types.ts";
+import { fieldLabel, reasonLabel } from "../analytics/readiness.ts";
 import { Page } from "../shell/Shell.tsx";
 import { useTitle, useWidth } from "../shell/hooks.ts";
 import { useUi } from "../state/ui.ts";
 import { ChartFrame, EChart, chartTokens } from "../analytics/charts.tsx";
+import { largeLossTooltip } from "../analytics/tooltip.ts";
 
 type Tokens = ReturnType<typeof chartTokens>;
 import { toScenario, useWhatIf } from "../analytics/useWhatIf.ts";
 
-const KPIS = ["claim_count", "incurred_total", "frequency_per_100_payroll", "severity_all", "paid_to_incurred", "litigation_rate", "ct_share", "open_claim_count", "reporting_lag_median_days", "closure_median_days"];
+const KPIS = ["claim_count", "claim_count_with_financials", "incurred_total", "frequency_per_100_payroll", "severity_all", "paid_to_incurred", "litigation_rate", "ct_share", "open_claim_count", "reporting_lag_median_days", "closure_median_days"];
 
 type Filters = { years: Set<number>; injury: "all" | "medicalOnly" | "indemnity"; bodyPart: string; jurisdiction: "all" | "CA" | "other"; ctOnly: boolean };
 
@@ -90,6 +94,8 @@ export function AnalyticsScreen() {
       title={<>Analytics <span className="lr-meta">· {quotes.data?.find((q) => q.quoteId === quoteId)?.displayName ?? quoteId}{payload.data?.documents[0]?.insuredName ? ` · ${payload.data.documents[0].insuredName}` : ""}</span></>}
       actions={<QuoteActions quoteId={quoteId} />}
     >
+      {payload.data?.readiness ? <ReadinessBanner readiness={payload.data.readiness} /> : null}
+      <QuoteTerms quoteId={quoteId} />
       <FilterBar filters={filters} onChange={setFilters} years={years} bodyParts={bodyParts} />
       <div className="analytics">
         <div className="analytics__main">
@@ -294,7 +300,7 @@ function LargeLossChart({ claims, snapshot, threshold }: { claims: AnalyticsClai
   const option = useCallback(
     (t: Tokens) => ({
       grid: { left: 64, right: 24, top: 16, bottom: 28 },
-      tooltip: { trigger: "item", formatter: (p: { data: [string, number, string] }) => `${p.data[2]}<br/>${p.data[0]} · ${usd(p.data[1])}` },
+      tooltip: { trigger: "item", formatter: largeLossTooltip },
       xAxis: { type: "time", axisLabel: { color: t.ink2 }, splitLine: { show: false } },
       yAxis: { type: "value", axisLabel: { color: t.ink2, formatter: (v: number) => usdCompact(v) }, splitLine: { lineStyle: { color: t.line } } },
       series: [
@@ -344,9 +350,13 @@ function DevelopmentChart({ snapshot }: { snapshot: FeatureSnapshot }) {
 // ------------------------------------------------------------------ actions
 
 function QuoteActions({ quoteId }: { quoteId: string }) {
+  const me = useMe();
   const push = usePushFlags(quoteId);
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  if (me.data && !me.data.canReview) {
+    return <p className="lr-meta">Read-only: exporting the memo, pushing flags and follow-ups are for underwriting roles.</p>;
+  }
   return (
     <div className="quote-actions">
       <button
@@ -459,10 +469,26 @@ function FollowUpDialog({ quoteId, onDone }: { quoteId: string; onDone: (m: stri
   );
 }
 
+/** Brief 29: the quote's target effective date and requested years (they drive R-15 and R-25), in the header. */
+function QuoteTerms({ quoteId }: { quoteId: string }) {
+  const ctx = useQuoteContext(quoteId);
+  const target = ctx.data?.targetPolicyEffectiveDate;
+  const years = ctx.data?.requestedPolicyYears ?? [];
+  return (
+    <p className="lr-meta analytics__terms">
+      {target || years.length
+        ? <>Quoting{target ? <> a policy effective <strong>{target}</strong></> : null}{years.length ? <>{target ? "; " : " "}requested policy years <strong>{years.join(", ")}</strong></> : null} (valuation and year checks R-15, R-25).</>
+        : "No target effective date or requested years: the valuation and year checks (R-15, R-25) do not run. Set them under Submission context."}
+    </p>
+  );
+}
+
 const contextSchema = z.object({
   payroll: z.array(z.object({ effectiveDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use yyyy-mm-dd."), amount: z.coerce.number({ message: "Enter an amount." }).min(0, "Cannot be negative.") })),
   fte: z.array(z.object({ effectiveDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use yyyy-mm-dd."), amount: z.coerce.number({ message: "Enter a count." }).min(0, "Cannot be negative.") })),
   lastDayWorked: z.string().regex(/^(\d{4}-\d{2}-\d{2})?$/, "Use yyyy-mm-dd.").optional(),
+  targetPolicyEffectiveDate: z.string().regex(/^(\d{4}-\d{2}-\d{2})?$/, "Use yyyy-mm-dd.").optional(),
+  requestedPolicyYears: z.string().regex(/^(\s*\d{4}\s*(,\s*\d{4}\s*)*)?$/, "Four-digit years separated by commas, e.g. 2022, 2023, 2024.").optional(),
 });
 type ContextValues = z.input<typeof contextSchema>;
 
@@ -471,11 +497,11 @@ function ContextEditor({ quoteId }: { quoteId: string }) {
   const ctx = useQuoteContext(quoteId);
   const put = usePutContext(quoteId);
   const [open, setOpen] = useState(false);
-  const { register, control, handleSubmit, formState, reset } = useForm<ContextValues>({ resolver: zodResolver(contextSchema), defaultValues: { payroll: [], fte: [], lastDayWorked: "" } });
+  const { register, control, handleSubmit, formState, reset } = useForm<ContextValues>({ resolver: zodResolver(contextSchema), defaultValues: { payroll: [], fte: [], lastDayWorked: "", targetPolicyEffectiveDate: "", requestedPolicyYears: "" } });
   const payroll = useFieldArray({ control, name: "payroll" });
   const fte = useFieldArray({ control, name: "fte" });
   useEffect(() => {
-    if (ctx.data) reset({ payroll: ctx.data.payrollByPeriod?.map((p) => ({ effectiveDate: p.effectiveDate, amount: p.amount })) ?? [], fte: ctx.data.fteByPeriod?.map((p) => ({ effectiveDate: p.effectiveDate, amount: p.amount })) ?? [], lastDayWorked: ctx.data.lastDayWorked ?? "" });
+    if (ctx.data) reset({ payroll: ctx.data.payrollByPeriod?.map((p) => ({ effectiveDate: p.effectiveDate, amount: p.amount })) ?? [], fte: ctx.data.fteByPeriod?.map((p) => ({ effectiveDate: p.effectiveDate, amount: p.amount })) ?? [], lastDayWorked: ctx.data.lastDayWorked ?? "", targetPolicyEffectiveDate: ctx.data.targetPolicyEffectiveDate ?? "", requestedPolicyYears: (ctx.data.requestedPolicyYears ?? []).join(", ") });
   }, [ctx.data, open]);
   const err = formState.errors;
   const n = (ctx.data?.payrollByPeriod?.length ?? 0) + (ctx.data?.fteByPeriod?.length ?? 0);
@@ -498,7 +524,9 @@ function ContextEditor({ quoteId }: { quoteId: string }) {
               noValidate
               onSubmit={handleSubmit(async (v) => {
                 const parsed = contextSchema.parse(v);
-                await put.mutateAsync({ quoteId, payrollByPeriod: parsed.payroll, fteByPeriod: parsed.fte, lastDayWorked: parsed.lastDayWorked || null });
+                const years = (parsed.requestedPolicyYears ?? "").split(",").map((y) => y.trim()).filter(Boolean).map(Number);
+                await put.mutateAsync({ quoteId, payrollByPeriod: parsed.payroll, fteByPeriod: parsed.fte, lastDayWorked: parsed.lastDayWorked || null,
+                  targetPolicyEffectiveDate: parsed.targetPolicyEffectiveDate || null, requestedPolicyYears: years.length ? years : null });
                 setOpen(false);
               })}
             >
@@ -528,12 +556,62 @@ function ContextEditor({ quoteId }: { quoteId: string }) {
                 <input id="ctx-ldw" className="lr-input" placeholder="yyyy-mm-dd" aria-invalid={!!err.lastDayWorked} aria-describedby={err.lastDayWorked ? "ctx-ldw-err" : "ctx-ldw-hint"} {...register("lastDayWorked")} />
                 {err.lastDayWorked ? <p id="ctx-ldw-err" className="lr-error">{err.lastDayWorked.message}</p> : <p id="ctx-ldw-hint" className="lr-hint">A claim's own last day worked, when the carrier prints it, wins.</p>}
               </div>
+              <div className="lr-field">
+                <label className="lr-label" htmlFor="ctx-tpe">Target policy effective date <span className="lr-meta">(optional; R-15)</span></label>
+                <input id="ctx-tpe" className="lr-input" placeholder="yyyy-mm-dd" aria-invalid={!!err.targetPolicyEffectiveDate} aria-describedby={err.targetPolicyEffectiveDate ? "ctx-tpe-err" : "ctx-tpe-hint"} {...register("targetPolicyEffectiveDate")} />
+                {err.targetPolicyEffectiveDate ? <p id="ctx-tpe-err" className="lr-error">{err.targetPolicyEffectiveDate.message}</p> : <p id="ctx-tpe-hint" className="lr-hint">The loss runs should be valued within 100 days of it.</p>}
+              </div>
+              <div className="lr-field">
+                <label className="lr-label" htmlFor="ctx-rpy">Requested policy years <span className="lr-meta">(optional; R-25)</span></label>
+                <input id="ctx-rpy" className="lr-input" placeholder="2022, 2023, 2024" aria-invalid={!!err.requestedPolicyYears} aria-describedby={err.requestedPolicyYears ? "ctx-rpy-err" : "ctx-rpy-hint"} {...register("requestedPolicyYears")} />
+                {err.requestedPolicyYears ? <p id="ctx-rpy-err" className="lr-error">{err.requestedPolicyYears.message}</p> : <p id="ctx-rpy-hint" className="lr-hint">Each year should have a policy period on the runs.</p>}
+              </div>
               {put.isError ? <p className="lr-error" role="alert">{(put.error as Error).message}</p> : null}
               <button type="submit" className="lr-btn lr-btn--primary" disabled={put.isPending}>{put.isPending ? "Saving…" : "Save context"}</button>
             </form>
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
+    </section>
+  );
+}
+
+/** Brief 24 step 2: whether the quote's values are all approved, and what still blocks it (pending reviews, unresolved values). */
+export function ReadinessBanner({ readiness }: { readiness: QuoteReadiness }) {
+  const excluded = readiness.rejectedDocuments.length;
+  const excludedNote = excluded > 0 ? ` ${count(excluded)} rejected document${excluded === 1 ? " is" : "s are"} excluded.` : "";
+  if (readiness.ready) {
+    return (
+      <section className="readiness readiness--ready" aria-label="Quote readiness">
+        <p><CircleCheck size={16} aria-hidden="true" /> <strong>Ready for quoting.</strong> Every value is approved.{excludedNote}</p>
+      </section>
+    );
+  }
+  const shown = readiness.blockingFields.slice(0, 5);
+  return (
+    <section className="readiness readiness--blocked" aria-label="Quote readiness">
+      <p>
+        <CircleAlert size={16} aria-hidden="true" /> <strong>Not ready for quoting.</strong>{" "}
+        {readiness.pendingDocuments.length > 0 ? `${count(readiness.pendingDocuments.length)} document${readiness.pendingDocuments.length === 1 ? "" : "s"} waiting for review. ` : ""}
+        {readiness.blockingFieldCount > 0 ? `${count(readiness.blockingFieldCount)} value${readiness.blockingFieldCount === 1 ? "" : "s"} not yet verified.` : ""}
+        {excludedNote}
+      </p>
+      {readiness.pendingDocuments.length > 0 || shown.length > 0 ? (
+        <ul className="readiness__list">
+          {readiness.pendingDocuments.map((d) => (
+            <li key={d.documentId}>
+              <Link to="/reviews/$documentId" params={{ documentId: d.documentId }}>Review {d.documentId}</Link>
+            </li>
+          ))}
+          {shown.map((f) => (
+            <li key={`${f.documentId}:${f.fieldPath}`}>
+              <Link to="/documents/$documentId" params={{ documentId: f.documentId }}>{fieldLabel(f.fieldPath)}</Link>{" "}
+              <span className="lr-meta">({reasonLabel(f.reason)})</span>
+            </li>
+          ))}
+          {readiness.blockingFieldCount > shown.length ? <li className="lr-meta">and {count(readiness.blockingFieldCount - shown.length)} more</li> : null}
+        </ul>
+      ) : null}
     </section>
   );
 }

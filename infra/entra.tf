@@ -7,6 +7,8 @@ locals {
     Underwriter = "Sees all uploads, decides reviews and overrides values."
     UWManager   = "Underwriter rights plus format retirement."
     Admin       = "Full access, including format retirement."
+    Engineer    = "Brief 26: works the Needs investigation queue and reads what a reviewer reads; cannot decide reviews or override values."
+    QuoteSystem = "Brief 25: the quote system's service identity; reads quote payloads, upload manifests and integration status; writes nothing."
   }
 }
 

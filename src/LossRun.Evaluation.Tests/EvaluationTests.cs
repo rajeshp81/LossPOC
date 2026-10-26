@@ -303,3 +303,43 @@ public class ScorerTests
         Assert.All(none, f => Assert.Equal("missing", f.Error));               // no document: everything missing, nothing excluded
     }
 }
+
+public class CuCacheTests
+{
+    private sealed class CountingCu : LossRun.Ingestion.ContentUnderstanding.IContentUnderstandingService
+    {
+        public int Calls { get; private set; }
+
+        public Task EnsureAnalyzerAsync(string analyzerId, CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task<LossRun.Ingestion.ContentUnderstanding.CuCallResult> AnalyzeAsync(string analyzerId, BinaryData content, string contentType, CancellationToken cancellationToken)
+        {
+            Calls++;
+            return Task.FromResult(new LossRun.Ingestion.ContentUnderstanding.CuCallResult(analyzerId, "op-1", "{\"id\":\"op-1\",\n\"result\":{}}", TimeSpan.FromSeconds(2)));
+        }
+    }
+
+    [Fact]
+    public async Task A_cached_call_is_served_from_disk_with_the_same_body_and_the_inner_service_is_not_called_again()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "cu-cache-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var inner = new CountingCu();
+            var cache = new CachingContentUnderstanding(inner, dir);
+            var first = await cache.AnalyzeAsync("prebuilt-layout", BinaryData.FromString("%PDF a"), "application/pdf", CancellationToken.None);
+            var second = await cache.AnalyzeAsync("prebuilt-layout", BinaryData.FromString("%PDF a"), "application/pdf", CancellationToken.None);
+            var other = await cache.AnalyzeAsync("prebuilt-layout", BinaryData.FromString("%PDF b"), "application/pdf", CancellationToken.None);
+
+            Assert.Equal(2, inner.Calls); // the repeat came from disk; different bytes are a different key
+            Assert.Equal(first.RawJson, second.RawJson); // a multi-line body survives
+            Assert.Equal(("op-1", "async+cache", TimeSpan.Zero), (second.OperationId, second.Mode, second.Latency));
+            Assert.Equal((1, 2), (cache.Hits, cache.Misses));
+            Assert.Equal("{\"id\":\"op-1\",\n\"result\":{}}", other.RawJson);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+}

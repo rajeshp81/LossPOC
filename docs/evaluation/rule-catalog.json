@@ -1,12 +1,12 @@
 {
-  "catalogVersion": "0.4.0",
-  "schemaVersion": "0.4.0",
+  "catalogVersion": "0.12.0",
+  "schemaVersion": "0.10.0",
   "expressionLanguageVersion": "1",
   "description": "Validation rule catalog for canonical loss run documents (canonical-schema.json). All ids are PROVISIONAL: the client's R-01..R-15 catalog was not in the repo when this was built (brief 03), so ids follow the brief's must-cover order and will be renumbered to that catalog when it lands. Rules are pure data; LossRun.Rules evaluates them deterministically with no I/O, on every document including replay hits.",
   "expressionLanguage": {
     "paths": "Dotted paths into the canonical document rooted at `claim`, `period`, `document`, `context` (RuleContext) or `item` (current element inside sum/count/unique). `document.claims` is every claim across all policy periods. `{var}` placeholders are bound by `forEach`.",
     "values": "{path}, {const}, {param} (rule params), {add:[...]} (strict: null if any operand null), {sumNonNull:[...]} (nulls ignored; null only if all null), {sub:[a,b]}, {sum:{over,path}} (nulls ignored; null if all null), {count:{over,where?}}, {daysBetween:[from,to]} (to - from in days), {coalesce:[...]}, {collect:{over,path,transform?}} (array of item values; transform `year` maps dates to years).",
-    "predicates": "{cmp:eq|ne|lt|le|gt|ge, left, right, tolerance?} (numeric tolerance in USD), {and:[...]}, {or:[...]}, {not:p}, {allKnown:[...]} (checks only the operands whose data is present), {in:{value, values}}, {isNull:v}, {notNull:v}, {notBlank:v}, {unique:{over, key, normalize?}}, {subsetOf:{value, of}} (every element of the value array is in `of`; unknown when value is null or empty).",
+    "predicates": "{cmp:eq|ne|lt|le|gt|ge, left, right, tolerance?, normalize?} (numeric tolerance in USD; normalize `text` compares strings as normalized text, case, punctuation and spacing ignored, since 0.12.0), {and:[...]}, {or:[...]}, {not:p}, {allKnown:[...]} (checks only the operands whose data is present), {in:{value, values}}, {isNull:v}, {notNull:v}, {notBlank:v}, {unique:{over, key, normalize?}}, {subsetOf:{value, of}} (every element of the value array is in `of`; unknown when value is null or empty).",
     "nullSemantics": "Three-valued: a comparison with a null operand is unknown. `when` not true -> not-applicable. `assert` true -> pass, false -> fail, unknown -> not-applicable (missing data is scored by completeness, not by these rules). Since 0.4.0 a pass is reported as not-informative when a value the rule read was derived by the carrier format (lineage extractor `derived`) purely from other values the same rule read (e.g. R-02 on incurred = paid + reserve): it is listed separately and counted with n/a in pass-rate denominators; it never blocks.",
     "severity": "hard = blocks straight-through (routes to review) and counts toward the first-pass hard-rule rate; soft = warning to the reviewer/underwriter; flag = routing signal (jurisdiction split, exclude from WC metrics, lag/large-loss analytics), never an error and never counted in pass rates.",
     "conditionalSeverity": "`severity` is the default; `severityOverrides` is an ordered list of {when, severity, reason} evaluated per instance, and the first override whose `when` is true sets the outcome's severity (e.g. R-20 hard only when expenseTreatment = separate; R-07/R-08 soft for cumulative trauma).",
@@ -147,7 +147,7 @@
         { "var": "m", "in": ["paid", "reserve", "incurred"] }
       ],
       "when": { "and": [ { "notNull": { "path": "period.subtotals" } }, { "cmp": "ne", "left": { "path": "period.detailLevel" }, "right": { "const": "summaryOnly" } } ] },
-      "assert": { "cmp": "eq", "left": { "path": "period.subtotals.{c}.{m}" }, "right": { "sum": { "over": "period.claims", "path": "item.{c}.{m}" } }, "tolerance": 1.0 },
+      "assert": {"or": [{"cmp": "eq", "left": {"path": "period.subtotals.{c}.{m}"}, "right": {"sum": {"over": "period.claims", "path": "item.{c}.{m}"}}, "tolerance": 1.0}, {"cmp": "eq", "left": {"path": "period.subtotals.{c}.{m}"}, "right": {"add": [{"sum": {"over": "period.claims", "path": "item.{c}.{m}"}}, {"sum": {"over": "period.keptRows", "path": "item.{c}.{m}"}}]}, "tolerance": 1.0}]},
       "message": "Printed {c} {m} subtotal for policy {policyNumber} does not equal the sum of its claim rows.",
       "source": "evaluation-and-wc-domain.md B4 H11; strategy report (printed subtotals are the free oracle for the learn loop); not applicable to summary-only periods (brief 03 Answers 2)"
     },
@@ -158,13 +158,7 @@
       "severity": "hard",
       "scope": "period",
       "when": { "and": [ { "notNull": { "path": "period.subtotals" } }, { "cmp": "ne", "left": { "path": "period.detailLevel" }, "right": { "const": "summaryOnly" } } ] },
-      "assert": {
-        "allKnown": [
-          { "cmp": "eq", "left": { "path": "period.subtotals.claimCount" }, "right": { "count": { "over": "period.claims" } } },
-          { "cmp": "eq", "left": { "path": "period.subtotals.openCount" }, "right": { "count": { "over": "period.claims", "where": { "in": { "value": { "path": "item.status" }, "values": ["open", "reopened"] } } } } },
-          { "cmp": "eq", "left": { "path": "period.subtotals.closedCount" }, "right": { "count": { "over": "period.claims", "where": { "cmp": "eq", "left": { "path": "item.status" }, "right": { "const": "closed" } } } } }
-        ]
-      },
+      "assert": {"allKnown": [{"or": [{"cmp": "eq", "left": {"path": "period.subtotals.claimCount"}, "right": {"count": {"over": "period.claims"}}}, {"cmp": "eq", "left": {"path": "period.subtotals.claimCount"}, "right": {"add": [{"count": {"over": "period.claims"}}, {"count": {"over": "period.keptRows"}}]}}]}, {"or": [{"cmp": "eq", "left": {"path": "period.subtotals.openCount"}, "right": {"count": {"over": "period.claims", "where": {"in": {"value": {"path": "item.status"}, "values": ["open", "reopened"]}}}}}, {"cmp": "eq", "left": {"path": "period.subtotals.openCount"}, "right": {"add": [{"count": {"over": "period.claims", "where": {"in": {"value": {"path": "item.status"}, "values": ["open", "reopened"]}}}}, {"count": {"over": "period.keptRows", "where": {"in": {"value": {"path": "item.status"}, "values": ["open", "reopened"]}}}}]}}]}, {"or": [{"cmp": "eq", "left": {"path": "period.subtotals.closedCount"}, "right": {"count": {"over": "period.claims", "where": {"cmp": "eq", "left": {"path": "item.status"}, "right": {"const": "closed"}}}}}, {"cmp": "eq", "left": {"path": "period.subtotals.closedCount"}, "right": {"add": [{"count": {"over": "period.claims", "where": {"cmp": "eq", "left": {"path": "item.status"}, "right": {"const": "closed"}}}}, {"count": {"over": "period.keptRows", "where": {"cmp": "eq", "left": {"path": "item.status"}, "right": {"const": "closed"}}}}]}}]}]},
       "message": "Printed open/closed/total claim counts for policy {policyNumber} do not match the claim rows (reopened counts as open).",
       "source": "evaluation-and-wc-domain.md B4 H12; TJC loss run 'Summary Total For' Open/Closed/TOTAL blocks; not applicable to summary-only periods (brief 03 Answers 2)"
     },
@@ -179,7 +173,7 @@
         { "var": "m", "in": ["paid", "reserve", "incurred"] }
       ],
       "when": { "and": [ { "notNull": { "path": "document.reportTotals" } }, { "cmp": "eq", "left": { "count": { "over": "document.policyPeriods", "where": { "cmp": "eq", "left": { "path": "item.detailLevel" }, "right": { "const": "summaryOnly" } } } }, "right": { "const": 0 } } ] },
-      "assert": { "cmp": "eq", "left": { "path": "document.reportTotals.{c}.{m}" }, "right": { "sum": { "over": "document.claims", "path": "item.{c}.{m}" } }, "tolerance": 1.0 },
+      "assert": {"or": [{"cmp": "eq", "left": {"path": "document.reportTotals.{c}.{m}"}, "right": {"sum": {"over": "document.claims", "path": "item.{c}.{m}"}}, "tolerance": 1.0}, {"cmp": "eq", "left": {"path": "document.reportTotals.{c}.{m}"}, "right": {"add": [{"sum": {"over": "document.claims", "path": "item.{c}.{m}"}}, {"sum": {"over": "document.keptRows", "path": "item.{c}.{m}"}}]}, "tolerance": 1.0}]},
       "message": "Printed grand total {c} {m} does not equal the sum of all claim rows.",
       "source": "evaluation-and-wc-domain.md B4 H11; not applicable when any period is summary-only (brief 03b Answers 1; R-26 covers those runs)"
     },
@@ -190,26 +184,20 @@
       "severity": "hard",
       "scope": "document",
       "when": { "and": [ { "notNull": { "path": "document.reportTotals" } }, { "cmp": "eq", "left": { "count": { "over": "document.policyPeriods", "where": { "cmp": "eq", "left": { "path": "item.detailLevel" }, "right": { "const": "summaryOnly" } } } }, "right": { "const": 0 } } ] },
-      "assert": {
-        "allKnown": [
-          { "cmp": "eq", "left": { "path": "document.reportTotals.claimCount" }, "right": { "count": { "over": "document.claims" } } },
-          { "cmp": "eq", "left": { "path": "document.reportTotals.openCount" }, "right": { "count": { "over": "document.claims", "where": { "in": { "value": { "path": "item.status" }, "values": ["open", "reopened"] } } } } },
-          { "cmp": "eq", "left": { "path": "document.reportTotals.closedCount" }, "right": { "count": { "over": "document.claims", "where": { "cmp": "eq", "left": { "path": "item.status" }, "right": { "const": "closed" } } } } }
-        ]
-      },
+      "assert": {"allKnown": [{"or": [{"cmp": "eq", "left": {"path": "document.reportTotals.claimCount"}, "right": {"count": {"over": "document.claims"}}}, {"cmp": "eq", "left": {"path": "document.reportTotals.claimCount"}, "right": {"add": [{"count": {"over": "document.claims"}}, {"count": {"over": "document.keptRows"}}]}}]}, {"or": [{"cmp": "eq", "left": {"path": "document.reportTotals.openCount"}, "right": {"count": {"over": "document.claims", "where": {"in": {"value": {"path": "item.status"}, "values": ["open", "reopened"]}}}}}, {"cmp": "eq", "left": {"path": "document.reportTotals.openCount"}, "right": {"add": [{"count": {"over": "document.claims", "where": {"in": {"value": {"path": "item.status"}, "values": ["open", "reopened"]}}}}, {"count": {"over": "document.keptRows", "where": {"in": {"value": {"path": "item.status"}, "values": ["open", "reopened"]}}}}]}}]}, {"or": [{"cmp": "eq", "left": {"path": "document.reportTotals.closedCount"}, "right": {"count": {"over": "document.claims", "where": {"cmp": "eq", "left": {"path": "item.status"}, "right": {"const": "closed"}}}}}, {"cmp": "eq", "left": {"path": "document.reportTotals.closedCount"}, "right": {"add": [{"count": {"over": "document.claims", "where": {"cmp": "eq", "left": {"path": "item.status"}, "right": {"const": "closed"}}}}, {"count": {"over": "document.keptRows", "where": {"cmp": "eq", "left": {"path": "item.status"}, "right": {"const": "closed"}}}}]}}]}]},
       "message": "Printed grand-total claim counts do not match the claim rows (reopened counts as open).",
       "source": "evaluation-and-wc-domain.md B4 H12; not applicable when any period is summary-only (brief 03b Answers 1)"
     },
     {
       "id": "R-14",
       "status": "provisional",
-      "name": "'No losses' statement means zero claim rows",
+      "name": "'No losses' statement means zero claim rows for that policy period",
       "severity": "hard",
-      "scope": "document",
-      "when": { "cmp": "eq", "left": { "path": "document.noLossesStatement" }, "right": { "const": true } },
-      "assert": { "cmp": "eq", "left": { "count": { "over": "document.claims" } }, "right": { "const": 0 } },
-      "message": "The run states no losses but claim rows were extracted.",
-      "source": "evaluation-and-wc-domain.md B4 H13; Vouch ('no losses were reported'); NJ 291A ('NONE')"
+      "scope": "period",
+      "when": { "cmp": "eq", "left": { "path": "period.noLossesStatement" }, "right": { "const": true } },
+      "assert": { "cmp": "eq", "left": { "count": { "over": "period.claims" } }, "right": { "const": 0 } },
+      "message": "Policy period {policyNumber} states no losses but claim rows were extracted for it.",
+      "source": "evaluation-and-wc-domain.md B4 H13; Vouch ('no losses were reported'); NJ 291A ('NONE'). Scoped per policy period since 0.5.0 (ADR 0016): real runs print 'no claims for this policy year' for some terms and claim rows for others (brief 17, P8). A document-level statement no period can take applies to every period"
     },
     {
       "id": "R-15",
@@ -282,12 +270,13 @@
       "severity": "soft",
       "scope": "claim",
       "forEach": [{ "var": "m", "in": ["paid", "reserve", "incurred"] }],
+      "when": { "cmp": "ne", "left": { "coalesce": [{ "path": "document.totalComposition" }, { "const": "allComponents" }] }, "right": { "const": "indemnityMedical" } },
       "assert": { "cmp": "eq", "left": { "path": "claim.total.{m}" }, "right": { "add": [{ "path": "claim.indemnity.{m}" }, { "path": "claim.medical.{m}" }, { "path": "claim.expense.{m}" }] }, "tolerance": 1.0 },
       "severityOverrides": [
         { "when": { "cmp": "eq", "left": { "path": "document.expenseTreatment" }, "right": { "const": "separate" } }, "severity": "hard", "reason": "Expense is printed in its own columns, so the identity must hold." }
       ],
       "message": "Total {m} on claim {claimNumber} is not indemnity + medical + expense (±$1).",
-      "source": "evaluation-and-wc-domain.md B4 H7; brief 03 Answers 6 (hard only when expenseTreatment = separate)",
+      "source": "evaluation-and-wc-domain.md B4 H7; brief 03 Answers 6 (hard only when expenseTreatment = separate); not applicable when the format declares totals of indemnity + medical only (ADR 0018, R-29)",
       "caNote": "Not applicable when a component column is absent; soft unless the carrier format declares expense as separate columns."
     },
     {
@@ -365,6 +354,66 @@
       "assert": { "cmp": "eq", "left": { "path": "document.reportTotals.{c}.{m}" }, "right": { "sum": { "over": "document.policyPeriods", "path": "item.subtotals.{c}.{m}" } }, "tolerance": 1.0 },
       "message": "Printed grand total {c} {m} does not equal the sum of the policy-period subtotals.",
       "source": "brief 03b Answers 1; evaluation-and-wc-domain.md B4 H11 (applies to summary-only runs, where R-12 cannot)"
-    }
+    },
+    {
+      "id": "R-27",
+      "status": "provisional",
+      "name": "A policy period with no claim rows says so",
+      "severity": "flag",
+      "scope": "period",
+      "when": { "and": [ { "cmp": "eq", "left": { "count": { "over": "period.claims" } }, "right": { "const": 0 } }, { "isNull": { "path": "period.subtotals" } } ] },
+      "assert": { "cmp": "eq", "left": { "path": "period.noLossesStatement" }, "right": { "const": true } },
+      "message": "Policy period {policyNumber} has no claim rows, no printed totals and no 'no losses' statement: confirm the term really had no claims.",
+      "source": "evaluation-and-wc-domain.md B4 H13 (companion of R-14); ADR 0016 (brief 18, P8): the third case of the per-period no-losses rule. A routing signal, not an error: an empty term without a statement is usually a term with no claims, but it is also what a missed table looks like. Summary-only periods (printed totals) are not empty"
+    },
+    {
+      "id": "R-28",
+      "status": "provisional",
+      "name": "A 'no losses' statement is tied to a policy period",
+      "severity": "flag",
+      "scope": "document",
+      "assert": { "cmp": "ne", "left": { "path": "document.unattributedNoLossesStatement" }, "right": { "const": true } },
+      "message": "The run prints a 'no losses' statement, but every policy period read lists claims: a period heading was probably not read.",
+      "source": "evaluation-and-wc-domain.md B4 H13 (companion of R-14 and R-27); brief 18 Answers 3: the mirror of R-27, a routing signal for the reviewer"
+    },
+    {
+      "id": "R-29",
+      "status": "provisional",
+      "name": "Indemnity + medical totals equal their components (±$1)",
+      "severity": "soft",
+      "scope": "claim",
+      "forEach": [{ "var": "m", "in": ["paid", "reserve", "incurred"] }],
+      "when": { "cmp": "eq", "left": { "path": "document.totalComposition" }, "right": { "const": "indemnityMedical" } },
+      "assert": { "cmp": "eq", "left": { "path": "claim.total.{m}" }, "right": { "add": [{ "path": "claim.indemnity.{m}" }, { "path": "claim.medical.{m}" }] }, "tolerance": 1.0 },
+      "severityOverrides": [
+        { "when": { "cmp": "eq", "left": { "path": "document.expenseTreatment" }, "right": { "const": "separate" } }, "severity": "hard", "reason": "Expense is printed in its own columns, so the named components must add up to the total." }
+      ],
+      "message": "Total {m} on claim {claimNumber} is not indemnity + medical (±$1), as its header names.",
+      "source": "evaluation-and-wc-domain.md B4 H7 (as R-20); ADR 0018: a header naming its components ('Total Incurred (Ind+Med)') declares the sum the verification checks"
+    },
+    {
+      "id": "R-30",
+      "status": "provisional",
+      "name": "Claim status is printed or verified",
+      "severity": "flag",
+      "scope": "document",
+      "assert": { "cmp": "eq", "left": { "count": { "over": "document.claims", "where": { "cmp": "eq", "left": { "path": "item.status" }, "right": { "const": "unknown" } } } }, "right": { "const": 0 } },
+      "message": "Claim status is unknown on some claims: the format prints no status and deriving it from the close date was not verified against printed open/closed counts.",
+      "source": "evaluation-and-wc-domain.md B4 (status vocabulary); brief 19 Answers 2: status from the close date only per format and verified, otherwise unknown and flagged"
+    },
+    {"id": "R-31", "status": "provisional", "name": "Kept rows of other lines have a printed total to reconcile against", "severity": "flag", "scope": "document", "when": {"cmp": "gt", "left": {"count": {"over": "document.keptRows"}}, "right": {"const": 0}}, "assert": {"or": [{"notNull": {"path": "document.reportTotals"}}, {"cmp": "gt", "left": {"count": {"over": "document.policyPeriods", "where": {"notNull": {"path": "item.subtotals"}}}}, "right": {"const": 0}}]}, "message": "Rows of another line of business were kept, not extracted, and the run prints no total to reconcile the workers' comp rows against: check that no kept row is a workers' comp claim.", "source": "evaluation-and-wc-domain.md B4 (reconciliation); brief 23 Answers 1 (ADR 0020 amendment): a flag shown in the review panel and the manifest, not a review trigger"},
+    {"id": "R-32", "status": "provisional", "name": "The valuation date is printed on the run", "severity": "flag", "scope": "document", "when": {"notNull": {"path": "document.valuationDate"}}, "assert": {"not": {"cmp": "eq", "left": {"path": "document.valuationDateSource"}, "right": {"const": "submission"}}}, "message": "The run prints no valuation date: the date is as stated by the submitter.", "source": "evaluation-and-wc-domain.md B1 (valuation date); brief 23 Answers 2: the submission's valuation date is used, never silently (lineage source submission; quote payload and pricing memo state it)"},
+    {"id": "R-34", "status": "provisional", "name": "Carrier and insured are different names", "severity": "soft", "scope": "document", "when": {"and": [{"notBlank": {"path": "document.carrierName"}}, {"notBlank": {"path": "document.insuredName"}}]}, "assert": {"cmp": "ne", "left": {"path": "document.carrierName"}, "right": {"path": "document.insuredName"}, "normalize": "text"}, "message": "The carrier name and the insured name are the same: one of them may have been read from the other's label. A self-insured employer can print its own name as both; confirm which.", "source": "evaluation-and-wc-domain.md B1 (carrier and insured, header-block fields); brief 35 §4 (brief 34 wake, corpus v5 c8: the insured delivered as the carrier on every replay). Soft, never blocking: a self-insured employer legitimately prints one name as both"}
+  ],
+  "quoteRules": [
+    {"id": "R-33", "status": "provisional", "name": "Required for quoting", "severity": "hard", "scope": "quote",
+     "requiredFields": ["carrierName", "valuationDate",
+       {"path": "policyPeriods[*].effectiveDate", "unless": "summaryOnlyLabelledPeriod"},
+       {"path": "policyPeriods[*].expirationDate", "unless": "summaryOnlyLabelledPeriod"},
+       "policyPeriods[*].claims[*].claimNumber", "policyPeriods[*].claims[*].dateOfInjury", "policyPeriods[*].claims[*].status",
+       "policyPeriods[*].claims[*].total.incurred"],
+     "conditions": {"summaryOnlyLabelledPeriod": "Period dates are required whenever the document has claim rows (a claim without a policy period cannot be allocated). They are not required for a period of a document without claim rows that is summary-only and carries its own year or range (periodLabel or periodKind, ADR 0017)."},
+     "message": "A value the quote needs is missing or not yet verified.",
+     "source": "evaluation-and-wc-domain.md A2 (key fields per claim); brief 24 step 2, review plan 2026-10-25 section 1 change 3, brief 24 Answers 1 (conditional period dates): quote readiness only, never document routing (the evaluator does not read quoteRules). Field list is an assumption to confirm with underwriting"}
   ]
 }

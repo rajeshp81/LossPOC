@@ -24,6 +24,22 @@ public sealed class DocumentGraph
     public List<GraphCell> Cells { get; set; } = [];
     public List<GraphWord> Words { get; set; } = [];
     public List<GraphSegment> Segments { get; set; } = [];
+
+    /// <summary>Brief 19 Answers 3: constructs the layout shows (ADR 0018), found at ingestion; null when none.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public List<LayoutEvidence>? LayoutEvidence { get; set; }
+
+    /// <summary>Brief 23 §1: document-level fields printed as "Label: value" in the header block, found at ingestion; null when none.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public List<HeaderField>? HeaderFields { get; set; }
+
+    /// <summary>ADR 0020: the line of business the graph prints (workersCompensation, property, …); null without evidence.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? LineOfBusiness { get; set; }
+
+    /// <summary>ADR 0021: <c>loss-analysis</c> or <c>changes-only</c> when the graph is that kind of report (kept, not processed); null for a loss run.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? ReportKind { get; set; }
     public FingerprintInputs FingerprintInputs { get; set; } = new();
     public List<string> Warnings { get; set; } = [];
 }
@@ -120,10 +136,35 @@ public sealed class GraphTable
     /// <summary>Canonical field each header resolved to via the glossary (null when unresolved), same order as HeaderTexts.</summary>
     public List<string?> HeaderFields { get; set; } = [];
 
+    /// <summary>Header repairs applied while composing HeaderTexts (brief 18, P4): the original text is kept for lineage.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public List<HeaderRepair>? HeaderRepairs { get; set; }
+
+    /// <summary>Columns whose header prints two fields in one cell ("Claim Number" over "Claim Type"; ADR 0018): column → fields, top first.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<int, List<string>>? StackedHeaders { get; set; }
+
+    /// <summary>Columns whose header uses a conditional component word with no reading in this table (brief 17 Answers 2).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public List<int>? AmbiguousHeaders { get; set; }
+
     /// <summary>A1 range of the table on the sheet (spreadsheets).</summary>
     public string? Range { get; set; }
     public List<double>? Polygon { get; set; }
 }
+
+/// <summary>
+/// Brief 19 Answers 3: ingestion's evidence that a claim table uses a spec-language construct (ADR 0018):
+/// <c>records-rows</c>, <c>records-lines</c> or <c>stacked</c>. The learn prompt states the construct as an instruction.
+/// </summary>
+public sealed record LayoutEvidence(string Construct, string? TableId, int Page, string Evidence);
+
+/// <summary>One header repair (brief 18, P4).</summary>
+/// <param name="Column">0-based column the repaired text belongs to.</param>
+/// <param name="Original">The header text composition would have produced without the repair.</param>
+/// <param name="Repaired">The header text after the repair.</param>
+/// <param name="Reason">merged-cell-split | form-row-dropped.</param>
+public sealed record HeaderRepair(int Column, string Original, string Repaired, string Reason);
 
 /// <summary>A table cell (PDF/image tables from CU, or every non-empty spreadsheet cell).</summary>
 public sealed class GraphCell
@@ -166,7 +207,9 @@ public sealed class GraphWord
 {
     public int Page { get; set; }
     public string Text { get; set; } = "";
-    public double Confidence { get; set; }
+
+    /// <summary>OCR confidence; null when the service gave none (brief 31: unknown, never 0 — aggregates use the known values only).</summary>
+    public double? Confidence { get; set; }
     public List<double>? Polygon { get; set; }
     public int? SpanOffset { get; set; }
 }
@@ -192,6 +235,17 @@ public sealed class GraphSegment
 
     /// <summary>Document id of the graph built for this segment (loss-run segments only).</summary>
     public string? ChildDocumentId { get; set; }
+
+    /// <summary>Why a segment is kept and not processed, for the upload manifest (brief 18, P6: "no loss table found").</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Reason { get; set; }
+
+    /// <summary>
+    /// The segment's loss tables are period summaries (year rows, counts and totals) with no claim identity column
+    /// (ADR 0017): a summary-only loss run. Null when not determined.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public bool? SummaryOnly { get; set; }
 }
 
 /// <summary>What the format fingerprint (brief 05) needs, extracted once here.</summary>
@@ -215,6 +269,27 @@ public sealed record DocumentCost(
     long TokensOut,
     decimal CostUsd,
     IReadOnlyList<CostLine> Breakdown,
-    int EmbeddingCalls = 0);
+    int EmbeddingCalls = 0)
+{
+    public const string MissingPrice = "missing price";
+
+    /// <summary>Brief 30 item 22: lines with no price in the table: their cost is unknown, so <see cref="CostUsd"/> covers the priced lines only.</summary>
+    public int UnpricedLines => Breakdown.Count(l => l.PriceSource == MissingPrice);
+
+    /// <summary>"service meter (model)" of each unpriced line.</summary>
+    public IReadOnlyList<string> Unpriced => [.. Breakdown.Where(l => l.PriceSource == MissingPrice).Select(l => $"{l.Service} {l.Meter}")];
+}
 
 public sealed record CostLine(string Service, string Meter, decimal Quantity, string Unit, decimal UnitPrice, decimal CostUsd, string? PriceSource);
+
+/// <summary>
+/// Brief 31 (brief 30 item 40): word confidence is null when the OCR service gives none. Aggregates read the known values only; with none known
+/// there is no OCR evidence, so a minimum reads as certain (1.0) and a mean is unknown (null).
+/// </summary>
+public static class WordConfidence
+{
+    public static double Min(IEnumerable<GraphWord> words) => words.Select(w => w.Confidence).OfType<double>().DefaultIfEmpty(1.0).Min();
+
+    public static double? Mean(IEnumerable<GraphWord> words) =>
+        words.Select(w => w.Confidence).OfType<double>().ToList() is { Count: > 0 } known ? known.Average() : null;
+}

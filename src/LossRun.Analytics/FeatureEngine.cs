@@ -199,6 +199,10 @@ public static partial class FeatureEngine
             case "claim_count":
                 value = rows.Count;
                 break;
+            case "claim_count_with_financials":
+                contributors = [.. rows.Where(r => r.Claim.ReportOnly != true)];
+                value = contributors.Count;
+                break;
             case "open_claim_count":
                 contributors = [.. rows.Where(r => r.Open)];
                 value = contributors.Count;

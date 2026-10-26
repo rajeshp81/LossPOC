@@ -28,6 +28,8 @@ export interface AnalyticsClaim {
   recoveryCents: number | null;
   /** The claimant's last day worked when the carrier prints it; else context.lastDayWorked applies. */
   lastDayWorked: string | null;
+  /** Recorded for reporting only, without financials (census-only status, incident indicator); absent when not printed. */
+  reportOnly?: boolean | null;
 }
 
 export interface AnalyticsContext {
@@ -42,6 +44,8 @@ export interface OverrideRef {
   id: string;
   claimId: string;
   field: string;
+  /** Brief 32 item 5: the as-reported view could not restore this override's stored old value (it shows the current one). */
+  unrevertable?: boolean | null;
 }
 
 export interface AnalyticsInput {

@@ -28,6 +28,11 @@ public static class Renderers
         "narrative" => Narrative(d),
         "xlsx-stacked" => XlsxStacked(d),
         "csv-wide" => CsvWide(d),
+        "two-line-records" => TwoLineRecords(d),
+        "claim-per-table" => ClaimPerTable(d),
+        "stacked-columns" => StackedColumns(d),
+        "csv-composite" => CsvComposite(d),
+        "measures-rows" => MeasuresRows(d),
         _ => throw new ArgumentOutOfRangeException(nameof(carrier), carrier.Layout, null),
     };
 
@@ -505,6 +510,496 @@ public static class Renderers
             ["policyNumber", "effectiveDate", "expirationDate"],
             [],
             []));
+    }
+
+    // ------------------------------------------------------------------ brief 19 construct layouts (ADR 0018; corpus-gen 0.4.0 constructs plan)
+
+    private static string StatusText(Claim claim) => claim.Status?.ToString() ?? "";
+
+    private static string TypeText(Claim claim) => claim.ClaimType == ClaimType.MedicalOnly ? "Medical Only" : "Indemnity";
+
+    private static string[] SixMoney(MoneyTriplet? ind, MoneyTriplet? med, MoneyTriplet? exp, MoneyTriplet? total) =>
+        [Money(ind?.Paid), Money(med?.Paid), Money(exp?.Paid), Money(ind?.Reserve), Money(med?.Reserve), Money(total?.Incurred)];
+
+    private static readonly string[] SixMoneyFields = ["indemnity.paid", "medical.paid", "expense.paid", "indemnity.reserve", "medical.reserve", "total.incurred"];
+
+    /// <summary>C6 (P2, records rows): each claim prints a key line and an amounts line in the same columns, under two header rows.</summary>
+    private static Rendered TwoLineRecords(LossRunDocument d)
+    {
+        using var c = new Canvas(11, 8.5, "Workers' Compensation Loss Run (synthetic)");
+        var title = new XFont("Arial", 14, XFontStyleEx.Bold);
+        var bold = new XFont("Arial", 8, XFontStyleEx.Bold);
+        var body = new XFont("Arial", 8, XFontStyleEx.Regular);
+        string[] line0 = ["Claim #:", "Loss State:", "Date of Injury:", "Reported:", "Status:", "Closed:", "Claimant:"];
+        string[] line1 = ["", "Ind Paid:", "Med Paid:", "Exp Paid:", "Ind Reserve:", "Med Reserve:", "Total Incurred:"];
+        double[] widths = [120, 88, 88, 88, 88, 88, 150];
+        const double h = 15;
+        c.Text(d.CarrierName!, title, c.Left);
+        c.Y += 18;
+        c.Text("Loss Experience Report - Workers' Compensation", bold, c.Left);
+        c.Y += 14;
+        c.Text($"Insured: {d.InsuredName}", body, c.Left);
+        c.Text($"Valued as of: {Date(d.ValuationDate)}", body, c.Left + 360);
+        c.Y += 20;
+
+        void Headers()
+        {
+            Row(c, line0, widths, bold, 7, h, header: true);
+            Row(c, line1, widths, bold, 7, h, header: true);
+        }
+
+        foreach (var p in d.PolicyPeriods)
+        {
+            var anchor = $"Policy {p.PolicyNumber}   Policy Period {Date(p.EffectiveDate)} - {Date(p.ExpirationDate)}";
+            if (!c.Fits(6 + 4 * h + 16))
+            {
+                c.NewPage();
+            }
+
+            c.Text(anchor, bold, c.Left);
+            c.Y += 6;
+            Headers();
+            foreach (var claim in p.Claims)
+            {
+                if (!c.Fits(2 * h))
+                {
+                    c.NewPage();
+                    c.Text(anchor + " (continued)", bold, c.Left);
+                    c.Y += 6;
+                    Headers();
+                }
+
+                Row(c, [claim.ClaimNumber!, claim.JurisdictionState ?? "", Date(claim.DateOfInjury), Date(claim.DateReported), StatusText(claim), Date(claim.DateClosed),
+                    claim.ClaimantName!], widths, body, 7, h);
+                Row(c, ["", .. SixMoney(claim.Indemnity, claim.Medical, claim.Expense, claim.Total)], widths, body, 1, h);
+            }
+
+            var s = p.Subtotals!;
+            if (!c.Fits(h))
+            {
+                c.NewPage();
+            }
+
+            Row(c, [$"Policy Total ({s.ClaimCount} claims)", .. SixMoney(s.Indemnity, s.Medical, s.Expense, s.Total)], widths, bold, 1, h);
+            c.Y += 16;
+        }
+
+        if (!c.Fits(h + 8))
+        {
+            c.NewPage();
+        }
+
+        var t = d.ReportTotals!;
+        Row(c, [$"GRAND TOTAL ({t.ClaimCount} claims)", .. SixMoney(t.Indemnity, t.Medical, t.Expense, t.Total)], widths, bold, 1, h);
+        var bytes = c.Save("Synthetic test document - not a real loss run.");
+        return new Rendered(bytes, "pdf", c.Pages, new PrintedFields(
+            ["claimNumber", "jurisdictionState", "dateOfInjury", "dateReported", "status", "dateClosed", "claimantName", .. SixMoneyFields],
+            ["carrierName", "insuredName", "valuationDate"],
+            ["policyNumber", "effectiveDate", "expirationDate"],
+            ["claimCount", .. SixMoneyFields],
+            ["claimCount", .. SixMoneyFields]));
+    }
+
+    private static readonly string[] MeasureComponents = ["total", "indemnity", "medical", "expense"];
+
+    private static readonly string[] MeasureFields = [.. MeasureComponents.SelectMany(c => new[] { $"{c}.paid", $"{c}.reserve", $"{c}.incurred" })];
+
+    /// <summary>One row per measure (Inc / Pd / O/S) under the component columns Total | Claim | Medical | Expense.</summary>
+    private static IEnumerable<string[]> MeasureRows(MoneyTriplet? total, MoneyTriplet? ind, MoneyTriplet? med, MoneyTriplet? exp)
+    {
+        yield return ["Inc:", Money(total?.Incurred), Money(ind?.Incurred), Money(med?.Incurred), Money(exp?.Incurred)];
+        yield return ["Pd:", Money(total?.Paid), Money(ind?.Paid), Money(med?.Paid), Money(exp?.Paid)];
+        yield return ["O/S:", Money(total?.Reserve), Money(ind?.Reserve), Money(med?.Reserve), Money(exp?.Reserve)];
+    }
+
+    /// <summary>
+    /// C10 (brief 22 Answers 1, measures as rows): each claim prints three rows, one per measure, labelled in a column of its own
+    /// (a blank header) under the components Total | Claim | Medical | Expense — "Claim" being the indemnity component. The
+    /// policy and grand totals print the same three rows. Modelled on a carrier-published sample; the data is synthetic.
+    /// </summary>
+    private static Rendered MeasuresRows(LossRunDocument d)
+    {
+        using var c = new Canvas(11, 8.5, "Workers' Compensation Loss Run (synthetic)");
+        var title = new XFont("Arial", 14, XFontStyleEx.Bold);
+        var bold = new XFont("Arial", 8, XFontStyleEx.Bold);
+        var body = new XFont("Arial", 8, XFontStyleEx.Regular);
+        string[] headers = ["Claim Number", "Claimant", "Date of Injury", "Status", "", "Total", "Claim", "Medical", "Expense"];
+        double[] widths = [92, 130, 72, 52, 36, 82, 82, 82, 82];
+        const double h = 14;
+        c.Text(d.CarrierName!, title, c.Left);
+        c.Y += 18;
+        c.Text("Detail Loss Report - Workers' Compensation", bold, c.Left);
+        c.Y += 14;
+        c.Text($"Insured: {d.InsuredName}", body, c.Left);
+        c.Text($"Valued as of: {Date(d.ValuationDate)}", body, c.Left + 360);
+        c.Y += 20;
+
+        void Record(string[] key, IEnumerable<string[]> measures, XFont font)
+        {
+            var first = true;
+            foreach (var m in measures)
+            {
+                Row(c, [.. first ? key : ["", "", "", ""], .. m], widths, font, 4, h);
+                first = false;
+            }
+        }
+
+        foreach (var p in d.PolicyPeriods)
+        {
+            var anchor = $"Policy {p.PolicyNumber}   Policy Period {Date(p.EffectiveDate)} - {Date(p.ExpirationDate)}";
+            if (!c.Fits(6 + 5 * h + 16))
+            {
+                c.NewPage();
+            }
+
+            c.Text(anchor, bold, c.Left);
+            c.Y += 6;
+            Row(c, headers, widths, bold, 4, h, header: true);
+            foreach (var claim in p.Claims)
+            {
+                if (!c.Fits(3 * h))
+                {
+                    c.NewPage();
+                    c.Text(anchor + " (continued)", bold, c.Left);
+                    c.Y += 6;
+                    Row(c, headers, widths, bold, 4, h, header: true);
+                }
+
+                Record([claim.ClaimNumber!, claim.ClaimantName!, Date(claim.DateOfInjury), StatusText(claim)], MeasureRows(claim.Total, claim.Indemnity, claim.Medical, claim.Expense), body);
+            }
+
+            var s = p.Subtotals!;
+            if (!c.Fits(3 * h))
+            {
+                c.NewPage();
+            }
+
+            Record([$"Policy Total ({s.ClaimCount} claims)", "", "", ""], MeasureRows(s.Total, s.Indemnity, s.Medical, s.Expense), bold);
+            c.Y += 16;
+        }
+
+        if (!c.Fits(3 * h + 8))
+        {
+            c.NewPage();
+        }
+
+        var t = d.ReportTotals!;
+        Record([$"GRAND TOTAL ({t.ClaimCount} claims)", "", "", ""], MeasureRows(t.Total, t.Indemnity, t.Medical, t.Expense), bold);
+        var bytes = c.Save("Synthetic test document - not a real loss run.");
+        return new Rendered(bytes, "pdf", c.Pages, new PrintedFields(
+            ["claimNumber", "claimantName", "dateOfInjury", "status", .. MeasureFields],
+            ["carrierName", "insuredName", "valuationDate"],
+            ["policyNumber", "effectiveDate", "expirationDate"],
+            ["claimCount", .. MeasureFields],
+            ["claimCount", .. MeasureFields]));
+    }
+
+    /// <summary>
+    /// C7 (P2, records lines): one small table per claim, then loose lines (claimant, claim type, the claim number on a line of
+    /// its own); per policy a "Policy Total:" line and at the end a "Total All Years:" line, amounts under the table's columns.
+    /// </summary>
+    private static Rendered ClaimPerTable(LossRunDocument d)
+    {
+        using var c = new Canvas(8.5, 11, "Workers' Compensation Loss Run (synthetic)");
+        var title = new XFont("Arial", 13, XFontStyleEx.Bold);
+        var bold = new XFont("Arial", 7.5, XFontStyleEx.Bold);
+        var body = new XFont("Arial", 7.5, XFontStyleEx.Regular);
+        string[] headers = ["Date of Loss", "Status", "Ind Paid", "Med Paid", "Exp Paid", "Ind Reserve", "Med Reserve", "Total Incurred"];
+        double[] widths = [66, 56, 66, 66, 62, 66, 66, 72];
+        const double h = 14;
+        c.Text(d.CarrierName!, title, c.Left);
+        c.Y += 16;
+        c.Text($"Named Insured: {d.InsuredName}", body, c.Left);
+        c.Y += 12;
+        c.Text($"Valuation Date: {Date(d.ValuationDate)}", body, c.Left);
+        c.Y += 18;
+
+        void AmountsLine(string label, Totals totals)
+        {
+            var x = c.Left;
+            c.Text(label, bold, x, c.Y + 10);
+            string[] amounts = ["", "", .. SixMoney(totals.Indemnity, totals.Medical, totals.Expense, totals.Total)];
+            for (var i = 0; i < widths.Length; i++)
+            {
+                if (amounts[i].Length > 0)
+                {
+                    c.G.DrawString(amounts[i], bold, XBrushes.Black, new XRect(x + 3, c.Y, widths[i] - 6, h), XStringFormats.CenterRight);
+                }
+
+                x += widths[i];
+            }
+
+            c.Y += h + 6;
+        }
+
+        var printedClaims = 0;
+        foreach (var p in d.PolicyPeriods)
+        {
+            if (!c.Fits(4 * h + 40))
+            {
+                c.NewPage();
+            }
+
+            c.Text($"Policy Number: {p.PolicyNumber}   Policy Term: {Date(p.EffectiveDate)} - {Date(p.ExpirationDate)}", bold, c.Left);
+            c.Y += 8;
+            foreach (var claim in p.Claims)
+            {
+                if (!c.Fits(2 * h + 40))
+                {
+                    c.NewPage();
+                }
+
+                Row(c, headers, widths, bold, 2, h, header: true);
+                Row(c, [Date(claim.DateOfInjury), StatusText(claim), .. SixMoney(claim.Indemnity, claim.Medical, claim.Expense, claim.Total)], widths, body, 2, h);
+                c.Y += 10;
+                c.Text($"Claimant: {claim.ClaimantName}", body, c.Left + 6);
+                c.Y += 11;
+                c.Text($"Claim Type: {TypeText(claim)}", body, c.Left + 6);
+                c.Y += 11;
+                c.Text(claim.ClaimNumber!, bold, c.Left + 6);
+                if (printedClaims++ % 2 == 1)
+                {
+                    // corpus-gen 0.6.0: a file number printed apart on the claim-number line (one printed line, two values).
+                    c.Text($"{1_000_000 + printedClaims * 7_919}", body, c.Left + 220);
+                }
+
+                c.Y += 12;
+            }
+
+            if (!c.Fits(h + 6))
+            {
+                c.NewPage();
+            }
+
+            AmountsLine("Policy Total:", p.Subtotals!);
+            c.Y += 10;
+        }
+
+        if (!c.Fits(h + 6))
+        {
+            c.NewPage();
+        }
+
+        AmountsLine("Total All Years:", d.ReportTotals!);
+        var bytes = c.Save("Synthetic test document - not a real loss run.");
+        return new Rendered(bytes, "pdf", c.Pages, new PrintedFields(
+            ["claimNumber", "claimantName", "claimType", "dateOfInjury", "status", .. SixMoneyFields],
+            ["carrierName", "insuredName", "valuationDate"],
+            ["policyNumber", "effectiveDate", "expirationDate"],
+            [.. SixMoneyFields],
+            [.. SixMoneyFields]));
+    }
+
+    /// <summary>C8 (P3): the first three columns print two fields stacked in one cell ("Claim Number" over "Claim Type").</summary>
+    private static Rendered StackedColumns(LossRunDocument d)
+    {
+        using var c = new Canvas(11, 8.5, "Workers' Compensation Loss Run (synthetic)");
+        var title = new XFont("Arial", 14, XFontStyleEx.Bold);
+        var bold = new XFont("Arial", 8, XFontStyleEx.Bold);
+        var body = new XFont("Arial", 8, XFontStyleEx.Regular);
+        string[] headers = ["Claim Number\nClaim Type", "Claimant\nStatus", "Injury Date\nReported", "Ind Paid", "Med Paid", "Exp Paid", "Ind Reserve", "Med Reserve", "Total Incurred"];
+        double[] widths = [96, 120, 74, 64, 64, 60, 64, 64, 70];
+        const double h = 24;
+
+        void Stacked(string[] cells, XFont font, bool header = false)
+        {
+            var x = c.Left;
+            for (var i = 0; i < cells.Length; i++)
+            {
+                var rect = new XRect(x, c.Y, widths[i], h);
+                if (header)
+                {
+                    c.G.DrawRectangle(XBrushes.Gainsboro, rect);
+                }
+
+                c.G.DrawRectangle(XPens.DarkGray, rect);
+                var lines = cells[i].Split('\n');
+                var numeric = i >= 3 && !header;
+                for (var k = 0; k < lines.Length; k++)
+                {
+                    var lineRect = lines.Length == 1 ? new XRect(x + 3, c.Y, widths[i] - 6, h) : new XRect(x + 3, c.Y + 2 + k * (h - 4) / 2, widths[i] - 6, (h - 4) / 2);
+                    c.G.DrawString(lines[k], font, XBrushes.Black, lineRect, numeric ? XStringFormats.CenterRight : XStringFormats.CenterLeft);
+                }
+
+                x += widths[i];
+            }
+
+            c.Y += h;
+        }
+
+        string[] Money5(MoneyTriplet? ind, MoneyTriplet? med, MoneyTriplet? exp, MoneyTriplet? total) => SixMoney(ind, med, exp, total);
+        c.Text(d.CarrierName!, title, c.Left);
+        c.Y += 18;
+        c.Text("Workers' Compensation Loss Run", bold, c.Left);
+        c.Y += 14;
+        c.Text($"Insured: {d.InsuredName}", body, c.Left);
+        c.Text($"Valued as of: {Date(d.ValuationDate)}", body, c.Left + 360);
+        c.Y += 20;
+        foreach (var p in d.PolicyPeriods)
+        {
+            var anchor = $"Policy {p.PolicyNumber}   Policy Period {Date(p.EffectiveDate)} - {Date(p.ExpirationDate)}";
+            if (!c.Fits(6 + 3 * h + 16))
+            {
+                c.NewPage();
+            }
+
+            c.Text(anchor, bold, c.Left);
+            c.Y += 6;
+            Stacked(headers, bold, header: true);
+            foreach (var claim in p.Claims)
+            {
+                if (!c.Fits(h))
+                {
+                    c.NewPage();
+                    c.Text(anchor + " (continued)", bold, c.Left);
+                    c.Y += 6;
+                    Stacked(headers, bold, header: true);
+                }
+
+                Stacked([$"{claim.ClaimNumber}\n{TypeText(claim)}", $"{claim.ClaimantName}\n{StatusText(claim)}", $"{Date(claim.DateOfInjury)}\n{Date(claim.DateReported)}",
+                    .. Money5(claim.Indemnity, claim.Medical, claim.Expense, claim.Total)], body);
+            }
+
+            var s = p.Subtotals!;
+            if (!c.Fits(h))
+            {
+                c.NewPage();
+            }
+
+            Stacked([$"Subtotal ({s.ClaimCount} claims)", "", "", .. Money5(s.Indemnity, s.Medical, s.Expense, s.Total)], bold);
+            c.Y += 16;
+        }
+
+        if (!c.Fits(h + 8))
+        {
+            c.NewPage();
+        }
+
+        var t = d.ReportTotals!;
+        Stacked([$"GRAND TOTAL ({t.ClaimCount} claims)", "", "", .. Money5(t.Indemnity, t.Medical, t.Expense, t.Total)], bold);
+        var bytes = c.Save("Synthetic test document - not a real loss run.");
+        return new Rendered(bytes, "pdf", c.Pages, new PrintedFields(
+            ["claimNumber", "claimType", "claimantName", "status", "dateOfInjury", "dateReported", .. SixMoneyFields],
+            ["carrierName", "insuredName", "valuationDate"],
+            ["policyNumber", "effectiveDate", "expirationDate"],
+            ["claimCount", .. SixMoneyFields],
+            ["claimCount", .. SixMoneyFields]));
+    }
+
+    /// <summary>
+    /// C9 (component-sum headers): a CSV whose totals are indemnity + medical, headed so ("Paid (Ind+Med)"), with expense in
+    /// separate columns. Truth: every claim's total is indemnity + medical and the document's totalComposition says so.
+    /// </summary>
+    private static Rendered CsvComposite(LossRunDocument d)
+    {
+        var sb = new StringBuilder("Policy Number,Pol Eff,Pol Exp,Valuation Date,Claim Number,Claimant,Loss Date,Claim Status,Ind Paid,Med Paid,Paid (Ind+Med),")
+            .Append("Ind Res,Med Res,Reserve (Ind+Med),Total Incurred (Ind+Med),Exp Paid,Exp Res\r\n");
+        static string Csv(decimal? m) => m?.ToString("0.00", CultureInfo.InvariantCulture) ?? "";
+        foreach (var p in d.PolicyPeriods)
+        {
+            foreach (var claim in p.Claims)
+            {
+                sb.AppendJoin(',', p.PolicyNumber, Date(p.EffectiveDate), Date(p.ExpirationDate), Date(d.ValuationDate), claim.ClaimNumber, $"\"{claim.ClaimantName}\"",
+                        Date(claim.DateOfInjury), claim.Status, Csv(claim.Indemnity?.Paid), Csv(claim.Medical?.Paid), Csv(claim.Total?.Paid), Csv(claim.Indemnity?.Reserve),
+                        Csv(claim.Medical?.Reserve), Csv(claim.Total?.Reserve), Csv(claim.Total?.Incurred), Csv(claim.Expense?.Paid), Csv(claim.Expense?.Reserve))
+                    .Append("\r\n");
+            }
+        }
+
+        return new Rendered(Encoding.UTF8.GetBytes(sb.ToString()), "csv", 1, new PrintedFields(
+            ["claimNumber", "claimantName", "dateOfInjury", "status", "indemnity.paid", "medical.paid", "total.paid", "indemnity.reserve", "medical.reserve", "total.reserve",
+             "total.incurred", "expense.paid", "expense.reserve"],
+            ["valuationDate"],
+            ["policyNumber", "effectiveDate", "expirationDate"],
+            [],
+            []));
+    }
+
+    /// <summary>C9 truth: totals are indemnity + medical (expense printed apart), recomputed for every claim, subtotal and the report.</summary>
+    public static LossRunDocument IndemnityMedicalTotals(LossRunDocument d)
+    {
+        static MoneyTriplet Sum(MoneyTriplet? a, MoneyTriplet? b) => new((a?.Paid ?? 0) + (b?.Paid ?? 0), (a?.Reserve ?? 0) + (b?.Reserve ?? 0), (a?.Incurred ?? 0) + (b?.Incurred ?? 0));
+        foreach (var claim in d.PolicyPeriods.SelectMany(p => p.Claims))
+        {
+            claim.Total = Sum(claim.Indemnity, claim.Medical);
+        }
+
+        foreach (var p in d.PolicyPeriods.Where(p => p.Subtotals is not null))
+        {
+            p.Subtotals!.Total = Sum(p.Subtotals.Indemnity, p.Subtotals.Medical);
+        }
+
+        if (d.ReportTotals is not null)
+        {
+            d.ReportTotals.Total = Sum(d.ReportTotals.Indemnity, d.ReportTotals.Medical);
+        }
+
+        d.TotalComposition = TotalComposition.IndemnityMedical;
+        d.ExpenseTreatment = ExpenseTreatment.Separate;
+        return d;
+    }
+
+    // ------------------------------------------------------------------ brief 18 renderings (not in the corpus v3 plan)
+
+    /// <summary>
+    /// ADR 0016: the c5 csv-wide layout where one policy period had no claims and the export prints a statement row for it
+    /// ("No claims exist for this policy year"). Truth: <paramref name="emptyPeriod"/> loses its claims and states no losses.
+    /// Returns the truth it rendered.
+    /// </summary>
+    public static (Rendered Rendered, LossRunDocument Truth) CsvWideWithNoLossesYear(LossRunDocument d, int emptyPeriod)
+    {
+        var period = d.PolicyPeriods[emptyPeriod];
+        period.Claims.Clear();
+        period.NoLossesStatement = true;
+        period.Subtotals = null;
+        d.ReportTotals = d.ReportTotals is null ? null : Totalize([.. d.PolicyPeriods.SelectMany(p => p.Claims)]);
+        var rendered = CsvWide(d);
+        var text = Encoding.UTF8.GetString(rendered.Bytes);
+        var lines = text.Split("\r\n").ToList();
+        var statement = string.Join(',', $"\"{d.CarrierName}\"", period.PolicyNumber, Date(period.EffectiveDate), Date(period.ExpirationDate), Date(d.ValuationDate),
+            "\"No claims exist for this policy year\"");
+        var at = 1 + d.PolicyPeriods.Take(emptyPeriod).Sum(p => p.Claims.Count);
+        lines.Insert(at, statement);
+        var printed = rendered.Printed with { PeriodFields = [.. rendered.Printed.PeriodFields, "noLossesStatement"] };
+        return (new Rendered(Encoding.UTF8.GetBytes(string.Join("\r\n", lines)), "csv", 1, printed), d);
+    }
+
+    /// <summary>
+    /// ADR 0017: a summary-only run in the c5 style: one row per fiscal year with counts by status, paid / reserve / incurred
+    /// by component and a deductible recovery, then a grand total row. Truth: every period summary-only, labelled by fiscal
+    /// year, its claims replaced by the printed subtotals. Returns the truth it rendered.
+    /// </summary>
+    public static (Rendered Rendered, LossRunDocument Truth) CsvPeriodSummary(LossRunDocument d)
+    {
+        var sb = new StringBuilder("Fiscal Year,Open Claims,Closed Claims,Total Claims,Ind Paid,Ind Res,Med Paid,Med Res,Exp Paid,Exp Res,Total Incurred,Deductible Recovery\r\n");
+        static string Csv(decimal? m) => m?.ToString("0.00", CultureInfo.InvariantCulture) ?? "";
+        string Row(string label, Totals t) => string.Join(',', label, t.OpenCount, t.ClosedCount, t.ClaimCount, Csv(t.Indemnity?.Paid), Csv(t.Indemnity?.Reserve),
+            Csv(t.Medical?.Paid), Csv(t.Medical?.Reserve), Csv(t.Expense?.Paid), Csv(t.Expense?.Reserve), Csv(t.Total?.Incurred), Csv(t.Recoveries?.Deductible)) + "\r\n";
+        foreach (var p in d.PolicyPeriods)
+        {
+            var totals = Totalize(p.Claims);
+            totals.Recoveries = new RecoveryAmounts { Deductible = Math.Round((totals.Total?.Paid ?? 0) * 0.1m, 2) };
+            p.Subtotals = totals;
+            p.Claims.Clear();
+            p.DetailLevel = DetailLevel.SummaryOnly;
+            p.PeriodKind = PeriodKind.FiscalYear;
+            p.PeriodLabel = $"FY {p.EffectiveDate?.Year}-{p.ExpirationDate?.Year % 100:00}";
+            (p.PolicyNumber, p.EffectiveDate, p.ExpirationDate, p.CarrierName) = (null, null, null, null);
+            sb.Append(Row(p.PeriodLabel, totals));
+        }
+
+        static MoneyTriplet Add(IEnumerable<MoneyTriplet?> parts) => new(parts.Sum(x => x?.Paid ?? 0), parts.Sum(x => x?.Reserve ?? 0), parts.Sum(x => x?.Incurred ?? 0));
+        var subtotals = d.PolicyPeriods.Select(p => p.Subtotals!).ToList();
+        d.ReportTotals = new Totals
+        {
+            ClaimCount = subtotals.Sum(t => t.ClaimCount), OpenCount = subtotals.Sum(t => t.OpenCount), ClosedCount = subtotals.Sum(t => t.ClosedCount),
+            Indemnity = Add(subtotals.Select(t => t.Indemnity)), Medical = Add(subtotals.Select(t => t.Medical)), Expense = Add(subtotals.Select(t => t.Expense)),
+            Total = Add(subtotals.Select(t => t.Total)), Recoveries = new RecoveryAmounts { Deductible = subtotals.Sum(t => t.Recoveries!.Deductible) },
+        };
+        sb.Append(Row("Grand Total", d.ReportTotals));
+        string[] subtotalFields = ["claimCount", "openCount", "closedCount", "indemnity.paid", "indemnity.reserve", "medical.paid", "medical.reserve", "expense.paid",
+            "expense.reserve", "total.incurred", "recoveries.deductible"];
+        return (new Rendered(Encoding.UTF8.GetBytes(sb.ToString()), "csv", 1, new PrintedFields([], [], ["periodLabel", "periodKind"], subtotalFields, subtotalFields)), d);
     }
 
     // ------------------------------------------------------------------ bundle, password, scans

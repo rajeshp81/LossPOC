@@ -41,6 +41,8 @@ public class ApiContractTests
         { "WorkspaceRequest", typeof(WorkspaceRequest) }, { "ChatWorkspace", typeof(ChatWorkspace) },
         { "ReopenRequest", typeof(ReopenRequest) }, { "OverrideRequest", typeof(OverrideRequest) }, { "OverrideResult", typeof(OverrideResult) },
         { "AnnotationRequest", typeof(AnnotationRequest) }, { "Annotation", typeof(Annotation) }, { "OutboxEntry", typeof(OutboxEntry) },
+        { "AliasDecision", typeof(LossRun.Formats.AliasDecision) }, { "LearnedAlias", typeof(LossRun.Contracts.LearnedMapping) },
+        { "AliasEvidence", typeof(LossRun.Contracts.AliasEvidence) },
     };
 
     [Theory]

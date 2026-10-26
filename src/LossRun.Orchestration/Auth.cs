@@ -13,6 +13,9 @@ namespace LossRun.Orchestration;
 public sealed record Caller(string UserId, string Role)
 {
     public bool IsReviewer => Roles.CanReview(Role);
+
+    /// <summary>Brief 26: reviewers and the Engineer role (read, never decide).</summary>
+    public bool IsReader => Roles.CanRead(Role);
     public bool SeesAllUploads => Role is not Roles.Applicant;
 }
 
@@ -27,12 +30,25 @@ public interface IAuthenticator
 /// audience, lifetime and signature against the tenant's OIDC metadata; the first known role in <c>roles</c> wins
 /// (highest privilege first). Uses Microsoft.IdentityModel directly, the libraries under Microsoft.Identity.Web.
 /// </summary>
-public sealed class EntraAuthenticator(string tenantId, string audience) : IAuthenticator
+public sealed class EntraAuthenticator : IAuthenticator
 {
-    private static readonly string[] RoleOrder = [Roles.Admin, Roles.UWManager, Roles.Underwriter, Roles.Applicant];
+    private static readonly string[] RoleOrder = [Roles.Admin, Roles.UWManager, Roles.Underwriter, Roles.Engineer, Roles.Applicant, Roles.QuoteSystem];
 
-    private readonly ConfigurationManager<OpenIdConnectConfiguration> _metadata = new(
-        $"https://login.microsoftonline.com/{tenantId}/v2.0/.well-known/openid-configuration", new OpenIdConnectConfigurationRetriever(), new HttpDocumentRetriever());
+    private readonly string tenantId;
+    private readonly string audience;
+    private readonly IConfigurationManager<OpenIdConnectConfiguration> _metadata;
+
+    public EntraAuthenticator(string tenantId, string audience)
+        : this(tenantId, audience, new ConfigurationManager<OpenIdConnectConfiguration>(
+            $"https://login.microsoftonline.com/{tenantId}/v2.0/.well-known/openid-configuration", new OpenIdConnectConfigurationRetriever(), new HttpDocumentRetriever()))
+    {
+    }
+
+    /// <summary>Brief 24 step 1: the tenant metadata from a given source (tests sign tokens with a local key, offline).</summary>
+    internal EntraAuthenticator(string tenantId, string audience, IConfigurationManager<OpenIdConnectConfiguration> metadata)
+    {
+        (this.tenantId, this.audience, _metadata) = (tenantId, audience, metadata);
+    }
 
     private readonly JsonWebTokenHandler _handler = new();
 

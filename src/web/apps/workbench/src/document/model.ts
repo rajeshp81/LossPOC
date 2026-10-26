@@ -1,5 +1,6 @@
 import { money, ruleStatus, isoDate, type LineageFacts, type SheetRegion, type SourceRegion } from "@lossrun/ui";
 import ruleNames from "virtual:rule-names";
+import { typedOldValue } from "../review/fieldTypes.ts";
 import type { AuditTrailEntry, Claim, DocumentResult, LineageRecord, Money, RuleOutcome, Totals } from "../api/types.ts";
 
 // The ledger ↔ lineage model: which canonical field path each ledger cell shows, the value, the page region, and the
@@ -41,6 +42,7 @@ export const FIELD_LABEL: Record<string, string> = {
   "causeOfInjury": "Cause of injury",
   "partOfBody": "Part of body",
   litigationFlag: "Litigation",
+  reportOnly: "Report only (no financials)",
 };
 
 export interface LedgerRow {
@@ -83,15 +85,19 @@ export function cellText(claim: Claim, col: LedgerColumn): string {
   if (v === null || v === undefined || v === "") return "—";
   if (col.kind === "date") return isoDate(String(v));
   if (col.field === "claimType") return v === "medicalOnly" ? "Medical only" : v === "indemnity" ? "Lost time" : String(v);
-  if (col.field === "status") return String(v).charAt(0).toUpperCase() + String(v).slice(1);
+  if (col.field === "status") return String(v).charAt(0).toUpperCase() + String(v).slice(1) + (claim.reportOnly ? " · report only" : "");
   return String(v);
 }
 
-/** Overrides from the audit trail, oldest first per path (as-reported = the value before the first). */
+/**
+ * Overrides from the audit trail, oldest first per path (as-reported = the value before the first). The API writes one
+ * `override` row per field with its `fieldPath`; the `review.override` row closes the decision and names no field
+ * (brief 24 step 1: the UI read `review.override` + fieldPath, which only the old mock wrote).
+ */
 export function overridesOf(audit: AuditTrailEntry[] | undefined): Map<string, AuditTrailEntry[]> {
   const map = new Map<string, AuditTrailEntry[]>();
   for (const e of [...(audit ?? [])].reverse()) {
-    if (e.action !== "review.override" || !e.fieldPath) continue;
+    if (e.action !== "override" || !e.fieldPath) continue;
     map.set(e.fieldPath, [...(map.get(e.fieldPath) ?? []), e]);
   }
   return map;
@@ -106,10 +112,8 @@ export function asReported(doc: DocumentResult, overrides: Map<string, AuditTrai
     const parts = path.match(/[^.[\]]+/g) ?? [];
     let node = copy.document as unknown as Record<string, unknown>;
     for (let i = 0; i < parts.length - 1 && node; i++) node = node[/^\d+$/.test(parts[i]) ? Number(parts[i]) : parts[i]] as Record<string, unknown>;
-    if (node) {
-      const n = old === null || old === undefined ? null : Number(old);
-      node[parts[parts.length - 1]] = n !== null && !Number.isNaN(n) && /^-?[\d.]+$/.test(old ?? "") ? n : old;
-    }
+    // Typed by the canonical field type, never by "looks like a number" (a digit-only claim number stays a string).
+    if (node) node[parts[parts.length - 1]] = typedOldValue(path, old);
   }
   return copy;
 }
@@ -195,6 +199,13 @@ export function valueText(doc: DocumentResult, path: string): string {
   return typeof v === "number" ? (Number.isInteger(v) && /count/i.test(path) ? String(v) : money(v)) : v === null || v === undefined ? "—" : String(v);
 }
 
+/** Brief 31 Answers 1: the lineage repair code as the reviewer reads it ("ocrRepair: l→I" → "OCR read the capital I as l"). */
+export function repairText(repair: string | null | undefined): string | null {
+  if (!repair) return null;
+  const ocr = /^ocrRepair:\s*(\S)→(\S)$/.exec(repair);
+  return ocr ? `OCR read the capital ${ocr[2]} as ${ocr[1]}` : repair;
+}
+
 export function factsFor(doc: DocumentResult, path: string, overrides: Map<string, AuditTrailEntry[]>): LineageFacts {
   const l = lineageOf(doc, path);
   const derivedFrom = l?.extractor === "derived" && l.sourceText ? l.sourceText.split(" + ").map((p) => labelOf(p)) : undefined;
@@ -209,6 +220,8 @@ export function factsFor(doc: DocumentResult, path: string, overrides: Map<strin
     format: l?.formatId ? `${l.formatId}@${l.formatVersion ?? "?"}` : doc.formatRef ?? null,
     extractor: l?.extractor ?? null,
     derivedFrom,
+    part: l?.part === null || l?.part === undefined ? null : l.part + 1,
+    repair: repairText(l?.repair),
     rules: rulesFor(doc, path).map((r) => ({ ruleId: r.ruleId, status: ruleStatus(r), message: r.message })),
     overrides: (overrides.get(path) ?? []).map((o) => ({ at: o.at.slice(0, 16).replace("T", " "), user: o.user, oldValue: o.oldValue, newValue: o.newValue, rationale: o.rationale })),
   };

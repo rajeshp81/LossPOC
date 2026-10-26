@@ -30,9 +30,10 @@ provider "azurerm" {
   subscription_id     = var.subscription_id
   storage_use_azuread = true
 
-  # No implicit provider registration during plan/apply; the ones we need are
-  # registered explicitly in providers.tf so the change is visible in the plan.
-  resource_provider_registrations = "none"
+  # Brief 30 item 25 (ADR 0027): poc = "none" (registered once, brief 01/02); elsewhere the provider registers the
+  # missing ones at init and never unregisters (providers.tf).
+  resource_provider_registrations = local.provider_registrations.set
+  resource_providers_to_register  = local.provider_registrations.extra
 
   features {
     key_vault {

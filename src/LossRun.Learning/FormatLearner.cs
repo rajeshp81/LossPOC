@@ -79,7 +79,13 @@ public sealed class FormatLearner(ILearnModel model, IFormatRegistry registry, L
             }
 
             // Mechanical lint fixes need no model call (brief 08b): printed constants become locators.
-            autofixes.AddRange(SpecLint.LocatePrintedConstants(spec, graph, glossary).Concat(SpecLint.RetargetRowLevelColumns(spec)).Concat(SpecLint.RetargetCodedColumns(spec)).Concat(SpecLint.MapLookupSubtotals(spec, graph, glossary)).Concat(SpecLint.RelaxRowKindPunctuation(spec))
+            autofixes.AddRange(SpecLint.LocatePrintedConstants(spec, graph, glossary).Concat(SpecLint.RetargetRowLevelColumns(spec)).Concat(SpecLint.RetargetByValueShape(spec, graph, glossary)).Concat(SpecLint.DeclareFillDown(spec, graph)).Concat(SpecLint.RetargetCodedColumns(spec)).Concat(SpecLint.FixInvertedLookupSubtotals(spec)).Concat(SpecLint.MapLookupSubtotals(spec, graph, glossary)).Concat(SpecLint.RelaxRowKindPunctuation(spec)).Concat(SpecLint.UnanchorTotalRowKinds(spec, graph)).Concat(SpecLint.DropInertParts(spec))
+                .Concat(SpecLint.LocateLabelNextDates(spec, graph, glossary)).Concat(SpecLint.MapPeriodDateColumns(spec, graph, glossary))
+                .Concat(SpecLint.FitNormalizers(spec, glossary)).Concat(SpecLint.KeepPrintedZeros(spec)).Concat(SpecLint.DropUnnamedComponents(spec, glossary)).Concat(SpecLint.FixPunctuationBoundaries(spec)).Concat(SpecLint.RepairStackedParts(spec)).Concat(SpecLint.RepairRecordUnder(spec, graph))
+                .Concat(SpecLint.RepairMeasureColumns(spec))
+                .Concat(SpecLint.DeclareAbsentComponents(spec, graph, glossary)).Concat(SpecLint.DeclareStatusFrom(spec, graph, glossary))
+                .Concat(SpecLint.LocateLabelRightValues(spec, graph, glossary)).Concat(SpecLint.RepairDocumentFields(spec, graph, glossary))
+                .Concat(SpecLint.LocateHeaderFields(spec, graph, glossary))
                 .Select(n => $"learn#{iteration} autofix: {n}"));
 
             Verification verification;
@@ -140,15 +146,16 @@ public sealed class FormatLearner(ILearnModel model, IFormatRegistry registry, L
 
         var best = attempts.Where(a => a.Verification is not null).MinBy(a => (a.Error is null ? 0 : 1, a.Verification!.Penalty));
         return Outcome(false, best?.Spec, best?.Verification, attempts,
-            [$"learn exhausted {maxIterations} iteration(s) without a verified spec → review", best?.Verification?.Summary ?? "no attempt produced a valid spec"],
+            [$"learn exhausted {maxIterations} iteration(s) without a verified spec → review", best?.Verification?.Summary ?? "no attempt produced a valid spec",
+                .. best?.Verification?.DocumentFacts ?? []],
             stopwatch.Elapsed);
     }
 
     internal static LearnOutcome Outcome(bool published, CarrierFormat? spec, Verification? verification, List<LearnAttempt> attempts, List<string> reasons, TimeSpan elapsed) =>
         new(published, spec, verification, attempts, attempts.SelectMany(a => a.Response.Usage).ToList(), reasons, elapsed);
 
-    internal async Task<Glossary> LearnedGlossaryAsync(CancellationToken cancellationToken) =>
-        CanonicalData.Glossary.WithLearned((await registry.GetLearnedGlossaryAsync(cancellationToken).ConfigureAwait(false)).Mappings);
+    /// <summary>The seed glossary with the active learned aliases (ADR 0019: candidates and retired aliases are never used).</summary>
+    internal Task<Glossary> LearnedGlossaryAsync(CancellationToken cancellationToken) => registry.GlossaryAsync(cancellationToken: cancellationToken);
 
     /// <summary>Pipeline-owned fields of a candidate under verification (final ids and versions are assigned at publish).</summary>
     private static void Candidate(CarrierFormat spec, DocumentGraph graph, CarrierFormat? prior)
@@ -243,12 +250,16 @@ public sealed class FormatLearner(ILearnModel model, IFormatRegistry registry, L
                 }, cancellationToken).ConfigureAwait(false);
         }
 
-        await registry.AppendLearnedMappingsAsync(LearnedMappings(spec, graph, glossary, deployment, modelVersion), cancellationToken).ConfigureAwait(false);
+        await registry.AppendLearnedMappingsAsync(LearnedMappings(spec, graph, deployment, modelVersion, verification), options.AliasPolicy, cancellationToken).ConfigureAwait(false);
         return spec;
     }
 
-    /// <summary>Mappings the seed glossary does not already resolve to the same target (glossary growth, brief 06 §6).</summary>
-    internal IReadOnlyList<LearnedMapping> LearnedMappings(CarrierFormat spec, DocumentGraph graph, Glossary glossary, string deployment, string? modelVersion) =>
+    /// <summary>
+    /// Mappings the seed glossary does not already resolve to the same target (glossary growth, brief 06 §6): candidate
+    /// aliases (ADR 0019) with this learn's provenance and verification evidence.
+    /// </summary>
+    internal IReadOnlyList<LearnedMapping> LearnedMappings(CarrierFormat spec, DocumentGraph graph, string deployment, string? modelVersion,
+        Verification? verification = null) =>
         spec.ColumnMap
             .Where(c => c.Target != "claim.rawStatus" && CanonicalData.Glossary.ResolveHeader(c.Source)?.Field != c.Target)
             .GroupBy(c => (c.Source, c.Target)).Select(g => g.First())
@@ -263,6 +274,10 @@ public sealed class FormatLearner(ILearnModel model, IFormatRegistry registry, L
                 Confidence = 0.9,
                 FirstSeenDocumentId = graph.DocumentId,
                 FirstSeenUtc = _clock.GetUtcNow(),
+                Status = AliasStatus.Candidate,
+                TotalsTie = verification?.TotalsTie,
+                VerificationGate = verification?.Gate(options.SpreadsheetMinRequiredCoverage),
+                Evidence = [new AliasEvidence { DocumentId = graph.DocumentId, FormatRef = spec.Ref, Route = "learn", TotalsTie = verification?.TotalsTie, AtUtc = _clock.GetUtcNow() }],
             })
             .ToList();
 

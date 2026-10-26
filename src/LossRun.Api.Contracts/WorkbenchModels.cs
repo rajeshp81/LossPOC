@@ -6,7 +6,8 @@ namespace LossRun.Api.Contracts;
 // context, audit trail, cost summary, memo export, flag push, follow-ups). Shapes are in docs/api/openapi.yaml.
 
 /// <summary><c>GET /me</c>: the caller as the API sees them (the UI's role-aware navigation reads this).</summary>
-public sealed record MeView(string UserId, string Role, bool CanReview);
+/// <param name="CanRead">Brief 26: reads what a reviewer reads (true for Engineer, who cannot decide or override).</param>
+public sealed record MeView(string UserId, string Role, bool CanReview, bool CanRead = false);
 
 /// <summary><c>GET /quotes</c> entry: a quote with loss-run documents (the top bar's quote selector).</summary>
 public sealed record QuoteSummary(string QuoteId, int Documents, int Claims, string? InsuredName, DateOnly? ValuationDate, int PendingReview,
@@ -19,7 +20,23 @@ public sealed record QuoteSummary(string QuoteId, int Documents, int Claims, str
 public sealed record QuoteLabel(string QuoteId, string? DisplayName, DateTimeOffset? RetiredAt, string? RetiredBy, DateTimeOffset UpdatedAt, string UpdatedBy);
 
 /// <summary><c>PATCH /quotes/{quoteId}</c> (UWManager, Admin): rename and/or retire / restore; the rationale is audited.</summary>
+/// <summary>Brief 30 item 1: who may attach uploads and context to a quote. <paramref name="ApplicantUserId"/> is the Applicant who created it;
+/// null when an underwriter role created it (or it predates the owner record): then only underwriter roles attach to it.</summary>
+public sealed record QuoteOwner(string QuoteId, string? ApplicantUserId, DateTimeOffset CreatedAt, string CreatedBy);
+
 public sealed record QuoteLabelRequest(string Rationale, string? DisplayName = null, bool? Retired = null);
+
+/// <summary>Brief 32 item 4: <c>POST /quotes/{quoteId}/owner</c> (UWManager, Admin): the Applicant who may attach to the quote, or null for underwriter roles only.</summary>
+public sealed record QuoteOwnerRequest(string Rationale, string? ApplicantUserId = null);
+
+/// <summary>Brief 26: <c>PATCH /escalations/{id}</c> — new | investigating | resolved | wont-fix, with a required note.</summary>
+public sealed record EscalationStatusRequest(string Status, string Note);
+
+/// <summary>Brief 26: <c>POST /escalations/{id}/tuning-items</c> — cause category a–g (tuning-loop.md) and a note.</summary>
+public sealed record TuningItemRequest(string Category, string Note);
+
+/// <summary>Brief 26: <c>POST /documents/{id}/flag</c> — "Flag for engineering" with the reviewer's note.</summary>
+public sealed record FlagRequest(string Note);
 
 /// <summary>An exposure for one policy period: payroll in dollars or an FTE count (report 10 answer 1).</summary>
 public sealed record PeriodExposure(DateOnly EffectiveDate, decimal Amount, string? PolicyNumber = null);
@@ -29,8 +46,16 @@ public sealed record PeriodExposure(DateOnly EffectiveDate, decimal Amount, stri
 /// from the exposures; post-termination CT from the claimant's last day worked (per claim when the carrier prints it,
 /// else <see cref="LastDayWorked"/>). Feature snapshots key on it.
 /// </summary>
+/// <param name="TargetPolicyEffectiveDate">Brief 29 §3: the effective date of the policy being quoted (R-15: valuation within 100 days of it).</param>
+/// <param name="RequestedPolicyYears">Brief 29 §3: the policy years the submission asks for (R-25: each present in the loss runs).</param>
 public sealed record QuoteContext(string QuoteId, IReadOnlyList<PeriodExposure>? PayrollByPeriod = null, IReadOnlyList<PeriodExposure>? FteByPeriod = null,
-    DateOnly? LastDayWorked = null, DateTimeOffset? UpdatedAt = null, string? UpdatedBy = null);
+    DateOnly? LastDayWorked = null, DateTimeOffset? UpdatedAt = null, string? UpdatedBy = null, DateOnly? TargetPolicyEffectiveDate = null,
+    IReadOnlyList<int>? RequestedPolicyYears = null)
+{
+    /// <summary>The rule context this quote supplies (null when it carries neither field: R-15 and R-25 stay not-applicable).</summary>
+    public LossRun.Rules.RuleContext? ToRuleContext() => TargetPolicyEffectiveDate is null && RequestedPolicyYears is not { Count: > 0 } ? null
+        : new LossRun.Rules.RuleContext { TargetPolicyEffectiveDate = TargetPolicyEffectiveDate, RequestedPolicyYears = RequestedPolicyYears };
+}
 
 /// <summary>One row of <c>GET /documents/{id}/audit</c> or <c>GET /quotes/{id}/audit</c> (dbo.vAuditTrail; Blob audit log locally).</summary>
 /// <param name="LedgerTransactionId">The SQL ledger transaction that committed the row; null in Blob mode.</param>

@@ -1,9 +1,9 @@
-# Azure AI Search for the chat service (brief 12, ADR 0002). Basic tier (decided 2026-10-23): the subscription's one
-# free-tier service is lossrun-search2 in lossrun-demo-rg. The index is data plane: its definition is
+# Azure AI Search for the chat service (brief 12, ADR 0002). Basic tier (decided 2026-10-23): a subscription holds at
+# most one free-tier service, and the POC subscription's was already in use. The index is data plane: its definition is
 # infra/search/lossrun-docs.index.json, created by "lossrun chat init-index" (RBAC, no keys).
 
 resource "azurerm_search_service" "poc" {
-  count = var.search_enabled ? 1 : 0
+  count = local.search_on ? 1 : 0 # brief 24: removed while hibernated
 
   name                         = local.names.search
   resource_group_name          = azurerm_resource_group.poc.name

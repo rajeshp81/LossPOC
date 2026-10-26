@@ -21,17 +21,38 @@ public sealed class WorkbenchApi(LossRunRuntime runtime)
     private static ApiResult Forbidden() => ApiResult.Error(403, "forbidden", "This is for underwriting roles.");
 
     /// <summary><c>GET /me</c>.</summary>
-    public static ApiResult Me(Caller caller) => ApiResult.Ok(new MeView(caller.UserId, caller.Role, caller.IsReviewer));
+    public static ApiResult Me(Caller caller) => ApiResult.Ok(new MeView(caller.UserId, caller.Role, caller.IsReviewer, caller.IsReader));
 
     /// <summary><c>GET /quotes[?includeRetired=true]</c>.</summary>
     public async Task<ApiResult> QuotesAsync(Caller caller, CancellationToken cancellationToken = default, bool includeRetired = false) =>
-        caller.IsReviewer ? ApiResult.Ok(await Records.ListQuotesAsync(cancellationToken, includeRetired).ConfigureAwait(false)) : Forbidden();
+        caller.IsReader ? ApiResult.Ok(await Records.ListQuotesAsync(cancellationToken, includeRetired).ConfigureAwait(false)) : Forbidden();
 
     /// <summary>
     /// <c>PATCH /quotes/{quoteId}</c> (brief 13 demo hygiene): sets the display name and/or retires or restores the quote.
     /// UWManager and Admin only; the rationale is required and every change is a ledger audit row. Nothing is deleted or
     /// re-keyed: a retired quote's documents, claims and audit trail stay readable by id.
     /// </summary>
+    /// <summary>
+    /// Brief 32 item 4: <c>POST /quotes/{quoteId}/owner</c>. UWManager and Admin transfer a quote to an Applicant, or clear its owner (underwriter roles only),
+    /// with a rationale; audited as <c>quote.owner</c> (old → new).
+    /// </summary>
+    public async Task<ApiResult> SetQuoteOwnerAsync(Caller caller, string quoteId, QuoteOwnerRequest request, CancellationToken cancellationToken = default)
+    {
+        if (caller.Role is not (Roles.UWManager or Roles.Admin))
+        {
+            return ApiResult.Error(403, "forbidden", "Transferring or clearing a quote's owner is for UWManager and Admin roles.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Rationale) || request.ApplicantUserId is { Length: 0 or > 256 })
+        {
+            return ApiResult.Error(400, "bad-owner", "Send { rationale, applicantUserId? (null clears the owner: underwriter roles only) }.");
+        }
+
+        var owner = new QuoteOwner(quoteId, request.ApplicantUserId?.Trim(), runtime.Clock.GetUtcNow(), caller.UserId);
+        await Records.SetQuoteOwnerAsync(owner, request.Rationale.Trim(), new Actor(caller.UserId, caller.Role, "api"), cancellationToken).ConfigureAwait(false);
+        return ApiResult.Ok(await Records.GetQuoteOwnerAsync(quoteId, cancellationToken).ConfigureAwait(false) ?? owner);
+    }
+
     public async Task<ApiResult> PatchQuoteAsync(Caller caller, string quoteId, QuoteLabelRequest request, CancellationToken cancellationToken = default)
     {
         if (caller.Role is not (Roles.UWManager or Roles.Admin))
@@ -44,9 +65,11 @@ public sealed class WorkbenchApi(LossRunRuntime runtime)
             return ApiResult.Error(400, "bad-label", "Send { rationale, displayName? (≤ 256 chars, empty clears it), retired? }.");
         }
 
-        if ((await Records.DocumentsOfQuoteAsync(quoteId, cancellationToken).ConfigureAwait(false)).Count == 0)
+        // Brief 23 follow-up: a quote whose only uploads failed has no documents but can still be retired (audited).
+        if ((await Records.DocumentsOfQuoteAsync(quoteId, cancellationToken).ConfigureAwait(false)).Count == 0
+            && (await Records.UploadsOfQuoteAsync(quoteId, cancellationToken).ConfigureAwait(false)).Count == 0)
         {
-            return ApiResult.Error(404, "not-found", $"Quote {quoteId} has no documents.");
+            return ApiResult.Error(404, "not-found", $"Quote {quoteId} has no documents or uploads.");
         }
 
         var now = runtime.Clock.GetUtcNow();
@@ -67,7 +90,7 @@ public sealed class WorkbenchApi(LossRunRuntime runtime)
 
     /// <summary><c>GET /quotes/{quoteId}/context</c>: the stored context, or an empty one.</summary>
     public async Task<ApiResult> GetContextAsync(Caller caller, string quoteId, CancellationToken cancellationToken = default) =>
-        caller.IsReviewer
+        caller.IsReader
             ? ApiResult.Ok(await Records.GetQuoteContextAsync(quoteId, cancellationToken).ConfigureAwait(false) ?? new QuoteContext(quoteId))
             : Forbidden();
 
@@ -79,7 +102,8 @@ public sealed class WorkbenchApi(LossRunRuntime runtime)
             return Forbidden();
         }
 
-        if ((Invalid(body.PayrollByPeriod) ?? Invalid(body.FteByPeriod)) is { } error)
+        if ((Invalid(body.PayrollByPeriod) ?? Invalid(body.FteByPeriod)
+                ?? (body.RequestedPolicyYears?.Any(y => y is < 1900 or > 2200) == true ? "requestedPolicyYears are four-digit policy years" : null)) is { } error)
         {
             return ApiResult.Error(400, "bad-context", error);
         }
@@ -99,7 +123,8 @@ public sealed class WorkbenchApi(LossRunRuntime runtime)
     public static async Task MergeSubmissionAsync(IRecordStore records, string quoteId, SubmissionInfo submission, Actor actor, DateTimeOffset at,
         CancellationToken cancellationToken)
     {
-        if (submission.PayrollByPeriod is not { Count: > 0 } && submission.FteByPeriod is not { Count: > 0 } && submission.LastDayWorked is null)
+        if (submission.PayrollByPeriod is not { Count: > 0 } && submission.FteByPeriod is not { Count: > 0 } && submission.LastDayWorked is null
+            && submission.TargetPolicyEffectiveDate is null && submission.RequestedPolicyYears is not { Count: > 0 })
         {
             return;
         }
@@ -113,6 +138,8 @@ public sealed class WorkbenchApi(LossRunRuntime runtime)
             PayrollByPeriod = Merge(current.PayrollByPeriod, submission.PayrollByPeriod),
             FteByPeriod = Merge(current.FteByPeriod, submission.FteByPeriod),
             LastDayWorked = submission.LastDayWorked ?? current.LastDayWorked,
+            TargetPolicyEffectiveDate = submission.TargetPolicyEffectiveDate ?? current.TargetPolicyEffectiveDate,
+            RequestedPolicyYears = submission.RequestedPolicyYears is { Count: > 0 } years ? years : current.RequestedPolicyYears,
             UpdatedAt = at, UpdatedBy = actor.UserId,
         }, actor, cancellationToken).ConfigureAwait(false);
     }
@@ -121,11 +148,11 @@ public sealed class WorkbenchApi(LossRunRuntime runtime)
 
     /// <summary><c>GET /documents/{documentId}/audit</c>.</summary>
     public async Task<ApiResult> DocumentAuditAsync(Caller caller, string documentId, CancellationToken cancellationToken = default) =>
-        caller.IsReviewer ? ApiResult.Ok(await Records.AuditTrailAsync(documentId, null, AuditMax, cancellationToken).ConfigureAwait(false)) : Forbidden();
+        caller.IsReader ? ApiResult.Ok(await Records.AuditTrailAsync(documentId, null, AuditMax, cancellationToken).ConfigureAwait(false)) : Forbidden();
 
     /// <summary><c>GET /quotes/{quoteId}/audit</c>: the quote's documents' events plus quote-level events.</summary>
     public async Task<ApiResult> QuoteAuditAsync(Caller caller, string quoteId, CancellationToken cancellationToken = default) =>
-        caller.IsReviewer ? ApiResult.Ok(await Records.AuditTrailAsync(null, quoteId, AuditMax, cancellationToken).ConfigureAwait(false)) : Forbidden();
+        caller.IsReader ? ApiResult.Ok(await Records.AuditTrailAsync(null, quoteId, AuditMax, cancellationToken).ConfigureAwait(false)) : Forbidden();
 
     // ------------------------------------------------------------------ costs
 
@@ -135,7 +162,7 @@ public sealed class WorkbenchApi(LossRunRuntime runtime)
     /// <summary><c>GET /costs</c>: POC-to-date metered cost by path and carrier, and the latest reconciliation to the Azure bill.</summary>
     public async Task<ApiResult> CostsAsync(Caller caller, CancellationToken cancellationToken = default)
     {
-        if (!caller.IsReviewer)
+        if (!caller.IsReader)
         {
             return Forbidden();
         }
@@ -184,6 +211,11 @@ public sealed class WorkbenchApi(LossRunRuntime runtime)
     /// <summary><c>GET /quotes/{quoteId}/memo?format=docx|json</c>: the pricing memo (Word; PDF via the pipeline step, docs/analytics/memo-pdf.md).</summary>
     public async Task<ApiResult> MemoAsync(Caller caller, string quoteId, string? format, CancellationToken cancellationToken = default)
     {
+        if (!caller.IsReviewer)
+        {
+            return Forbidden(); // the export also pushes the memo's link to the quote record (a write)
+        }
+
         if (format is not (null or "" or "docx" or "json"))
         {
             return ApiResult.Error(400, "bad-format", "format is 'docx' or 'json'; PDF is produced by the export pipeline (LibreOffice headless).");
@@ -226,6 +258,11 @@ public sealed class WorkbenchApi(LossRunRuntime runtime)
     /// <summary><c>POST /quotes/{quoteId}/flags</c>: records the flag push (counts per flag) as an audit event.</summary>
     public async Task<ApiResult> PushFlagsAsync(Caller caller, string quoteId, FlagPushRequest body, CancellationToken cancellationToken = default)
     {
+        if (!caller.IsReviewer)
+        {
+            return Forbidden();
+        }
+
         var analytics = new QuoteAnalytics(runtime);
         var (account, error) = await analytics.LoadAsync(caller, quoteId, cancellationToken).ConfigureAwait(false);
         if (error is not null)
@@ -308,14 +345,14 @@ public sealed class WorkbenchApi(LossRunRuntime runtime)
 
     /// <summary><c>GET /quotes/{quoteId}/integration</c>: what was sent to the quote system for this quote and what it answered.</summary>
     public async Task<ApiResult> IntegrationAsync(Caller caller, string? quoteId, CancellationToken cancellationToken = default) =>
-        caller.IsReviewer
+        caller.IsReader || caller.Role == Roles.QuoteSystem
             ? ApiResult.Ok((await Records.OutboxAsync(quoteId, AuditMax, cancellationToken).ConfigureAwait(false)).Select(o => o.ToEntry()).ToList())
             : Forbidden();
 
     /// <summary><c>GET /quotes/{quoteId}/follow-ups</c>, newest first.</summary>
     public async Task<ApiResult> FollowUpsAsync(Caller caller, string quoteId, CancellationToken cancellationToken = default)
     {
-        if (!caller.IsReviewer)
+        if (!caller.IsReader)
         {
             return Forbidden();
         }

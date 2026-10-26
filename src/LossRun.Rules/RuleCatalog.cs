@@ -21,24 +21,57 @@ public sealed partial class RuleCatalog
 
     private static readonly IReadOnlyDictionary<RuleScope, string[]> AllowedCollections = new Dictionary<RuleScope, string[]>
     {
-        [RuleScope.Claim] = ["period.claims", "document.claims", "document.policyPeriods"],
-        [RuleScope.Period] = ["period.claims", "document.claims", "document.policyPeriods"],
-        [RuleScope.Document] = ["document.claims", "document.policyPeriods"],
+        [RuleScope.Claim] = ["period.claims", "document.claims", "document.policyPeriods", "period.keptRows", "document.keptRows"],
+        [RuleScope.Period] = ["period.claims", "document.claims", "document.policyPeriods", "period.keptRows", "document.keptRows"],
+        [RuleScope.Document] = ["document.claims", "document.policyPeriods", "document.keptRows"],
     };
 
-    private RuleCatalog(string catalogVersion, string schemaVersion, IReadOnlyList<RuleDefinition> rules)
+    private RuleCatalog(string catalogVersion, string schemaVersion, IReadOnlyList<RuleDefinition> rules, IReadOnlyList<QuoteRuleDefinition> quoteRules,
+        IReadOnlySet<string>? contextRules = null)
     {
         CatalogVersion = catalogVersion;
         SchemaVersion = schemaVersion;
         Rules = rules;
+        QuoteRules = quoteRules;
+        ContextRules = contextRules ?? new HashSet<string>();
     }
+
+    /// <summary>
+    /// Brief 29 §3: rules that read the submission context (<c>context.*</c>: R-15, R-25). They judge the submission, not the
+    /// extraction, so routing does not count them toward a delta repair; they still go to the reviewer.
+    /// </summary>
+    public IReadOnlySet<string> ContextRules { get; }
 
     public string CatalogVersion { get; }
     public string SchemaVersion { get; }
+
+    /// <summary>The document rules: what <see cref="RuleEvaluator"/> runs and what routing reads.</summary>
     public IReadOnlyList<RuleDefinition> Rules { get; }
+
+    /// <summary>
+    /// Brief 24 step 2: quote-level rules (catalog <c>quoteRules</c>). The evaluator never reads them, so they cannot change a
+    /// document's routing; quote readiness and field status do.
+    /// </summary>
+    public IReadOnlyList<QuoteRuleDefinition> QuoteRules { get; }
+
+    /// <summary>The R-33 field paths a quote needs (lineage paths; <c>[*]</c> = every period or claim).</summary>
+    public IReadOnlyList<RequiredField> RequiredForQuoting => QuoteRules.FirstOrDefault(q => q.RequiredFields.Count > 0)?.RequiredFields ?? [];
 
     /// <summary>The catalog embedded from docs/evaluation/rule-catalog.json at build time.</summary>
     public static RuleCatalog Embedded => EmbeddedCatalog.Value;
+
+    /// <summary>Brief 30 item 41: the tolerance a rule's assertion compares with (its first <c>cmp</c>), so code that pre-checks the same
+    /// reconciliation (replay's total-row realignment) uses the catalog's number, not its own.</summary>
+    public decimal ToleranceOf(string ruleId) => Rules.FirstOrDefault(r => r.Id == ruleId) is { } rule ? FirstTolerance(rule.Assert) ?? 0m : 0m;
+
+    private static decimal? FirstTolerance(Expr expr) => expr switch
+    {
+        CmpExpr c => c.Tolerance,
+        OrExpr o => o.Operands.Select(FirstTolerance).FirstOrDefault(t => t is not null),
+        AndExpr a => a.Operands.Select(FirstTolerance).FirstOrDefault(t => t is not null),
+        NotExpr n => FirstTolerance(n.Operand),
+        _ => null,
+    };
 
     public static RuleCatalog Load(string json)
     {
@@ -57,13 +90,62 @@ public sealed partial class RuleCatalog
         }
 
         var rules = rulesNode.Select((node, i) => ParseRule(node as JsonObject ?? throw new RuleCatalogException($"rules[{i}] is not an object."), i)).ToList();
-        var duplicate = rules.GroupBy(r => r.Id).FirstOrDefault(g => g.Count() > 1);
+        var contextRules = rulesNode.OfType<JsonObject>().Where(r => (r["assert"]?.ToJsonString() + r["when"]?.ToJsonString()).Contains("\"context.", StringComparison.Ordinal))
+            .Select(r => r["id"]!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
+        var quoteRules = root["quoteRules"] is JsonArray quoteNode
+            ? quoteNode.Select((node, i) => ParseQuoteRule(node as JsonObject ?? throw new RuleCatalogException($"quoteRules[{i}] is not an object."), i)).ToList()
+            : [];
+        var duplicate = rules.Select(r => r.Id).Concat(quoteRules.Select(q => q.Id)).GroupBy(id => id).FirstOrDefault(g => g.Count() > 1);
         if (duplicate is not null)
         {
             throw new RuleCatalogException($"Duplicate rule id {duplicate.Key}.");
         }
 
-        return new RuleCatalog(catalogVersion, schemaVersion, rules);
+        return new RuleCatalog(catalogVersion, schemaVersion, rules, quoteRules, contextRules);
+    }
+
+    private static QuoteRuleDefinition ParseQuoteRule(JsonObject node, int index)
+    {
+        var where = $"quoteRules[{index}]";
+        var id = RequiredString(node, "id", where);
+        where = $"rule {id}";
+        if (!RuleIdPattern().IsMatch(id))
+        {
+            throw new RuleCatalogException($"{where}: id must look like R-01.");
+        }
+
+        if (RequiredString(node, "scope", where) != "quote")
+        {
+            throw new RuleCatalogException($"{where}: a quoteRules entry has scope quote.");
+        }
+
+        var conditions = node["conditions"] as JsonObject ?? [];
+        RequiredField Field(JsonNode? f)
+        {
+            var (path, unless) = f switch
+            {
+                JsonValue v when v.TryGetValue<string>(out var s) => (s, null),
+                JsonObject o => (o["path"]?.GetValue<string>(), o["unless"]?.GetValue<string>()),
+                _ => (null, null),
+            };
+            if (path is null || !FieldPathPattern().IsMatch(path))
+            {
+                throw new RuleCatalogException($"{where}: requiredFields entries are lineage paths such as policyPeriods[*].claims[*].claimNumber.");
+            }
+
+            if (unless is not null && (!RequiredField.KnownConditions.Contains(unless) || !conditions.ContainsKey(unless)))
+            {
+                throw new RuleCatalogException($"{where}: condition '{unless}' must be one the code knows and described under conditions.");
+            }
+
+            return new RequiredField(path, unless);
+        }
+
+        var fields = node["requiredFields"] is JsonArray list
+            ? list.Select(Field).ToList()
+            : throw new RuleCatalogException($"{where}: missing requiredFields.");
+        return new QuoteRuleDefinition(id, RequiredString(node, "status", where), RequiredString(node, "name", where),
+            ParseSeverity(RequiredString(node, "severity", where), where), fields, RequiredString(node, "message", where), RequiredString(node, "source", where));
     }
 
     private static RuleDefinition ParseRule(JsonObject node, int index)
@@ -247,6 +329,9 @@ public sealed partial class RuleCatalog
 
     [GeneratedRegex(@"^R-\d{2}$")]
     private static partial Regex RuleIdPattern();
+
+    [GeneratedRegex(@"^[A-Za-z][A-Za-z0-9]*(\[(\*|\d+)\])?(\.[A-Za-z][A-Za-z0-9]*(\[(\*|\d+)\])?)*$")]
+    private static partial Regex FieldPathPattern();
 
     [GeneratedRegex(@"^[A-Za-z][A-Za-z0-9]*$")]
     private static partial Regex IdentifierPattern();

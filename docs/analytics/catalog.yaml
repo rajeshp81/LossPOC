@@ -9,7 +9,7 @@
 # (src/web/packages/metrics, TypeScript, reads catalog.json generated from this file). Golden tests assert both produce
 # byte-identical snapshots. Change a definition here, bump catalogVersion, regenerate catalog.json and the golden file.
 
-catalogVersion: 1.1.0
+catalogVersion: 1.3.0
 owner: underwriting-analytics
 approvers: [chief-actuary, uw-manager]
 
@@ -22,6 +22,7 @@ conventions:
   excluded: "Rows whose lineOfBusiness is printed and is not WC are always excluded (counted by non_wc_excluded_count). Scenario exclusions apply after that."
   ct: "A claim is cumulative trauma (CA LC §3208.1/§5412) when flagged CT, or nature-of-injury code 60–83, or cause code 97/98, or type-of-loss 02/03, or the description says cumulative / CT / repetitive. Post-termination when the date of injury is on or after the claimant's last day worked: the claim's own lastDayWorked when the carrier prints it, else the quote context's account-level date (report 10 answer 1)."
   notMeasurable: "A metric whose value is null prints notMeasurable with the reason: the missing input (no payroll / no FTE count in the submission context; no last day worked; no litigation flag, recoveries or cause / body-part / nature codes printed; no valuation date), else 'no contributing claims'. Added in 1.1.0 with claim.lastDayWorked."
+  fromSummary: "ADR 0017 (brief 18): a summary-only loss run prints period rows (counts, paid / reserve / incurred) and no claims. fromSummary: yes marks the metrics computed from those rows (LossRun.Analytics.PeriodSummaries; by-year breakdowns keyed by the printed period label); every other metric is notMeasurable for a summary-only document. Claim-level metrics and the what-if scenario see only claim rows. Added in 1.2.0."
 
 scenario:
   description: "What-if parameters (underwriter-analytics.md KQ2). Applied identically by server and client; the baseline is the scenario with every parameter at its default."
@@ -63,6 +64,7 @@ metrics:
     description: Number of included claims.
     type: simple
     unit: count
+    fromSummary: yes
     expr: count(claim)
     agg: count
     nulls: "Never null; 0 for an account with no claims."
@@ -71,11 +73,27 @@ metrics:
     tolerance: { kind: exact }
     owner: underwriting-analytics
 
+  - name: claim_count_with_financials
+    label: Claims with financials
+    description: "Included claims that carry financials: claim_count less the claims recorded for reporting only (claim.reportOnly; a census-only status or an incident indicator). Shown beside claim_count, so a count is read with both totals (brief 22 Answers 4). Added in 1.3.0."
+    type: simple
+    unit: count
+    fromSummary: no
+    expr: count(claim where reportOnly is not true)
+    agg: count
+    filters: ["reportOnly is not true"]
+    nulls: "Never null; equals claim_count when no claim is flagged report-only."
+    inputs: [{ field: claim.claimNumber, transformation: AGGREGATION }, { field: claim.reportOnly, transformation: AGGREGATION }]
+    valuation: "As of each document's valuation date; a census-only claim gains financials at a later valuation."
+    tolerance: { kind: exact }
+    owner: underwriting-analytics
+
   - name: open_claim_count
     label: Open claims
     description: Claims whose status is open or reopened.
     type: simple
     unit: count
+    fromSummary: yes
     expr: count(claim where status in (open, reopened))
     agg: count
     filters: ["status in (open, reopened)"]
@@ -90,6 +108,7 @@ metrics:
     description: Claims whose status is closed.
     type: simple
     unit: count
+    fromSummary: yes
     expr: count(claim where status = closed)
     agg: count
     filters: ["status = closed"]
@@ -104,6 +123,7 @@ metrics:
     description: Claims whose status is reopened.
     type: simple
     unit: count
+    fromSummary: no
     expr: count(claim where status = reopened)
     agg: count
     filters: ["status = reopened"]
@@ -118,6 +138,7 @@ metrics:
     description: Claims of type medical-only.
     type: simple
     unit: count
+    fromSummary: no
     expr: count(claim where claimType = medicalOnly)
     agg: count
     filters: ["claimType = medicalOnly"]
@@ -132,6 +153,7 @@ metrics:
     description: Claims of type indemnity (lost time).
     type: simple
     unit: count
+    fromSummary: no
     expr: count(claim where claimType = indemnity)
     agg: count
     filters: ["claimType = indemnity"]
@@ -146,6 +168,7 @@ metrics:
     description: Lost-time claims as a share of all claims (national rule of thumb 20–25 %, §B3).
     type: ratio
     unit: ratio
+    fromSummary: no
     expr: lost_time_count / claim_count
     numerator: lost_time_count
     denominator: claim_count
@@ -161,6 +184,7 @@ metrics:
     description: Paid indemnity + medical + expense; breakdown by component.
     type: simple
     unit: money
+    fromSummary: yes
     expr: sum(indemnity.paid + medical.paid + expense.paid)
     agg: sum
     breakdown: component
@@ -175,6 +199,7 @@ metrics:
     description: Case reserves indemnity + medical + expense; breakdown by component.
     type: simple
     unit: money
+    fromSummary: yes
     expr: sum(indemnity.reserve + medical.reserve + expense.reserve)
     agg: sum
     breakdown: component
@@ -189,6 +214,7 @@ metrics:
     description: Paid + reserves, all components; breakdown by component.
     type: simple
     unit: money
+    fromSummary: yes
     expr: sum(paid + reserve) over indemnity, medical, expense
     agg: sum
     breakdown: component
@@ -204,6 +230,7 @@ metrics:
     description: Claims per $100 of payroll over the policy years for which payroll is supplied; breakdown by policy year.
     type: ratio
     unit: rate
+    fromSummary: no
     expr: claim_count / (payroll / 100)
     numerator: claim_count
     denominator: payroll / 100
@@ -220,6 +247,7 @@ metrics:
     description: Claims per 100 full-time-equivalent employees over the policy years for which FTE is supplied; breakdown by policy year.
     type: ratio
     unit: rate
+    fromSummary: no
     expr: claim_count / (fte / 100)
     numerator: claim_count
     denominator: fte / 100
@@ -235,6 +263,7 @@ metrics:
     description: Claim counts per policy year (frequency per policy year when no exposure is supplied); value is the number of policy years.
     type: simple
     unit: count
+    fromSummary: yes
     expr: count(claim) group by policyYear
     agg: count
     breakdown: policyYear
@@ -250,6 +279,7 @@ metrics:
     description: Average total incurred per claim.
     type: ratio
     unit: money
+    fromSummary: yes
     expr: incurred_total / claim_count
     numerator: incurred_total
     denominator: claim_count
@@ -264,6 +294,7 @@ metrics:
     description: Average total incurred per lost-time claim.
     type: ratio
     unit: money
+    fromSummary: no
     expr: incurred_total(lost time) / lost_time_count
     numerator: incurred_total where claimType = indemnity
     denominator: lost_time_count
@@ -279,6 +310,7 @@ metrics:
     description: Total paid over total incurred. Low in old years means reserve-heavy open claims; 1.0 with open claims suggests under-reserving (interpretation only, no published norm, §B5).
     type: ratio
     unit: ratio
+    fromSummary: yes
     expr: paid_total / incurred_total
     numerator: paid_total
     denominator: incurred_total
@@ -294,6 +326,7 @@ metrics:
     description: Claims with total incurred at or above the threshold (default $100,000); breakdown at $100K / $250K / $500K.
     type: simple
     unit: count
+    fromSummary: no
     expr: count(claim where incurred >= threshold)
     agg: count
     breakdown: threshold
@@ -309,6 +342,7 @@ metrics:
     description: Incurred of claims at or above the threshold over total incurred; breakdown per threshold.
     type: ratio
     unit: ratio
+    fromSummary: no
     expr: incurred_total(large) / incurred_total
     numerator: incurred_total where incurred >= threshold
     denominator: incurred_total
@@ -325,6 +359,7 @@ metrics:
     description: Total incurred with each claim limited to the cap; value at $250K, breakdown at $250K and $500K.
     type: derived
     unit: money
+    fromSummary: no
     expr: sum(min(incurred, cap))
     agg: sum
     breakdown: threshold
@@ -341,6 +376,7 @@ metrics:
     description: The five causes of injury with the most incurred; value is the top cause's incurred.
     type: simple
     unit: money
+    fromSummary: no
     expr: sum(incurred) group by cause top 5
     agg: sum
     breakdown: cause
@@ -356,6 +392,7 @@ metrics:
     description: The five causes of injury with the most claims; value is the top cause's claim count.
     type: simple
     unit: count
+    fromSummary: no
     expr: count(claim) group by cause top 5
     agg: count
     breakdown: cause
@@ -371,6 +408,7 @@ metrics:
     description: The five parts of body with the most incurred; value is the top one's incurred.
     type: simple
     unit: money
+    fromSummary: no
     expr: sum(incurred) group by partOfBody top 5
     agg: sum
     breakdown: bodyPart
@@ -386,6 +424,7 @@ metrics:
     description: The five parts of body with the most claims; value is the top one's claim count.
     type: simple
     unit: count
+    fromSummary: no
     expr: count(claim) group by partOfBody top 5
     agg: count
     breakdown: bodyPart
@@ -401,6 +440,7 @@ metrics:
     description: The five natures of injury with the most incurred; value is the top one's incurred.
     type: simple
     unit: money
+    fromSummary: no
     expr: sum(incurred) group by natureOfInjury top 5
     agg: sum
     breakdown: nature
@@ -416,6 +456,7 @@ metrics:
     description: The five natures of injury with the most claims; value is the top one's claim count.
     type: simple
     unit: count
+    fromSummary: no
     expr: count(claim) group by natureOfInjury top 5
     agg: count
     breakdown: nature
@@ -432,6 +473,7 @@ metrics:
     description: Litigated claims over lost-time (indemnity) claims (§B5); double digits signal a trust problem (§B3).
     type: ratio
     unit: ratio
+    fromSummary: no
     expr: count(litigated and lost time) / lost_time_count
     numerator: count(claim where litigationFlag and claimType = indemnity)
     denominator: lost_time_count
@@ -447,6 +489,7 @@ metrics:
     description: Cumulative-trauma claims over all claims (see conventions.ct).
     type: ratio
     unit: ratio
+    fromSummary: no
     expr: count(ct) / claim_count
     numerator: count(claim where ct)
     denominator: claim_count
@@ -462,6 +505,7 @@ metrics:
     description: Cumulative-trauma lost-time claims over lost-time claims — the WCIRB measure.
     type: ratio
     unit: ratio
+    fromSummary: no
     expr: count(ct and lost time) / lost_time_count
     numerator: count(claim where ct and claimType = indemnity)
     denominator: lost_time_count
@@ -477,6 +521,7 @@ metrics:
     description: CT claims whose date of injury is on or after the last day worked.
     type: simple
     unit: count
+    fromSummary: no
     expr: count(claim where ct and dateOfInjury >= lastDayWorked)
     agg: count
     filters: ["ct", "dateOfInjury >= context.lastDayWorked"]
@@ -492,6 +537,7 @@ metrics:
     description: Recoveries over gross incurred on claims with a recovery (§B5 'subrogation effectiveness').
     type: ratio
     unit: ratio
+    fromSummary: no
     expr: sum(recovery) / sum(incurred where recovery > 0)
     numerator: sum(recoverySubrogation)
     denominator: incurred_total where recoverySubrogation > 0
@@ -508,6 +554,7 @@ metrics:
     description: Median days from date of injury to date closed, closed claims.
     type: simple
     unit: days
+    fromSummary: no
     expr: median(dateClosed - dateOfInjury) where status = closed
     agg: median
     filters: ["status = closed", "dateClosed and dateOfInjury present"]
@@ -523,6 +570,7 @@ metrics:
     description: Open claims by days from date of injury to the valuation date — buckets <1y, 1–2y, 2–3y, 3y+; value is the open claims with a date of injury.
     type: simple
     unit: count
+    fromSummary: no
     expr: count(open claim) group by age bucket
     agg: count
     breakdown: ageBucket
@@ -538,6 +586,7 @@ metrics:
     description: Median days from date of injury to date reported.
     type: simple
     unit: days
+    fromSummary: no
     expr: median(dateReported - dateOfInjury)
     agg: median
     filters: ["dateReported and dateOfInjury present"]
@@ -553,6 +602,7 @@ metrics:
     description: 90th-percentile (nearest-rank) days from date of injury to date reported.
     type: simple
     unit: days
+    fromSummary: no
     expr: p90(dateReported - dateOfInjury)
     agg: percentile
     params: { percentile: 90 }
@@ -567,6 +617,7 @@ metrics:
     description: Claims reported more than 30 days after the date of injury over claims with both dates.
     type: ratio
     unit: ratio
+    fromSummary: no
     expr: count(lag > 30) / count(lag present)
     numerator: count(claim where dateReported - dateOfInjury > 30)
     denominator: count(claim where both dates present)
@@ -583,6 +634,7 @@ metrics:
     description: Total incurred per policy year; value is the total.
     type: cumulative
     unit: money
+    fromSummary: yes
     expr: sum(incurred) group by policyYear
     agg: sum
     breakdown: policyYear
@@ -597,6 +649,7 @@ metrics:
     description: Total paid per policy year; value is the total.
     type: cumulative
     unit: money
+    fromSummary: yes
     expr: sum(paid) group by policyYear
     agg: sum
     breakdown: policyYear
@@ -611,6 +664,7 @@ metrics:
     description: Average incurred per claim per policy year; value is the all-year severity.
     type: ratio
     unit: money
+    fromSummary: no
     expr: incurred_by_policy_year / claim_count_by_policy_year
     numerator: incurred_by_policy_year
     denominator: claim_count_by_policy_year
@@ -626,6 +680,7 @@ metrics:
     description: Paid over incurred per policy year — the development view of one valuation; value is the all-year ratio.
     type: ratio
     unit: ratio
+    fromSummary: no
     expr: paid_by_policy_year / incurred_by_policy_year
     numerator: paid_by_policy_year
     denominator: incurred_by_policy_year
@@ -642,6 +697,7 @@ metrics:
     description: Claims whose jurisdiction is printed and is not CA, over all claims; breakdown is each jurisdiction's share of claims.
     type: ratio
     unit: ratio
+    fromSummary: no
     expr: count(jurisdiction not CA) / claim_count
     numerator: count(claim where jurisdictionState present and not CA)
     denominator: claim_count
@@ -658,6 +714,7 @@ metrics:
     description: Rows whose line of business is printed and is not WC (GL, auto…), excluded from every other metric.
     type: simple
     unit: count
+    fromSummary: no
     expr: count(claim where lineOfBusiness present and not WC)
     agg: count
     filters: ["lineOfBusiness present and not WC"]

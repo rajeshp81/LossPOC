@@ -39,25 +39,30 @@ public interface IFormatRegistry
     /// <summary>Read-modify-write of the stats sidecar; the Blob implementation guards it with the blob ETag and retries.</summary>
     Task UpdateStatsAsync(string formatId, Action<FieldStats> update, CancellationToken cancellationToken = default);
 
-    /// <summary>The learned-glossary sidecar (<c>glossary-learned.json</c>); empty when none was written yet.</summary>
+    /// <summary>The learned glossary aliases (ADR 0019; <c>glossary-learned.json</c> or SQL); empty when none was written yet.</summary>
     Task<LearnedGlossary> GetLearnedGlossaryAsync(CancellationToken cancellationToken = default);
 
-    /// <summary>Appends mappings (append-only; a header+field+format already present is not added twice).</summary>
-    Task AppendLearnedMappingsAsync(IReadOnlyList<LearnedMapping> mappings, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Read-modify-write of the learned aliases (ADR 0019): <paramref name="update"/> applies one <see cref="AliasLifecycle"/>
+    /// step and returns what it changed; the store persists it atomically (Blob: ETag retry; SQL: one transaction).
+    /// </summary>
+    Task<IReadOnlyList<AliasChange>> UpdateLearnedGlossaryAsync(Func<LearnedGlossary, IReadOnlyList<AliasChange>> update, CancellationToken cancellationToken = default);
 }
 
-internal static class LearnedGlossaryMerge
+public static class LearnedGlossaryRegistryExtensions
 {
-    public static void Append(LearnedGlossary glossary, IEnumerable<LearnedMapping> mappings)
+    /// <summary>A learn verified and published: its new mappings become candidates (ADR 0019 1), or add evidence to existing aliases.</summary>
+    public static async Task<IReadOnlyList<AliasChange>> AppendLearnedMappingsAsync(this IFormatRegistry registry, IReadOnlyList<LearnedMapping> mappings,
+        AliasPolicy? policy = null, CancellationToken cancellationToken = default)
     {
-        foreach (var m in mappings)
-        {
-            if (!glossary.Mappings.Any(x => x.Header == m.Header && x.CanonicalField == m.CanonicalField && x.FormatId == m.FormatId))
-            {
-                glossary.Mappings.Add(m);
-            }
-        }
+        var withHand = await (policy ?? AliasPolicy.Default).WithRegistryAsync(registry, cancellationToken).ConfigureAwait(false); // brief 29 Answers 4
+        return await registry.UpdateLearnedGlossaryAsync(g => AliasLifecycle.RecordLearned(g, mappings, withHand), cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>The seed glossary with the active learned aliases attached (what ingestion, routing, replay and learn resolve headers with).</summary>
+    public static async Task<Glossary> GlossaryAsync(this IFormatRegistry registry, Glossary? seed = null, CancellationToken cancellationToken = default) =>
+        (seed ?? CanonicalData.Glossary).WithLearned((await registry.GetLearnedGlossaryAsync(cancellationToken).ConfigureAwait(false)).Mappings
+            .Where(m => m.Status == AliasStatus.Active));
 }
 
 public sealed class InMemoryFormatRegistry : IFormatRegistry
@@ -139,24 +144,25 @@ public sealed class InMemoryFormatRegistry : IFormatRegistry
         return Task.CompletedTask;
     }
 
-    private readonly LearnedGlossary _learned = new();
+    private string _learned = JsonSerializer.Serialize(new LearnedGlossary(), CanonicalJson.Options); // serialized: callers cannot mutate it
 
     public Task<LearnedGlossary> GetLearnedGlossaryAsync(CancellationToken cancellationToken = default)
     {
         lock (_gate)
         {
-            return Task.FromResult(new LearnedGlossary { Mappings = [.. _learned.Mappings] });
+            return Task.FromResult(JsonSerializer.Deserialize<LearnedGlossary>(_learned, CanonicalJson.Options)!);
         }
     }
 
-    public Task AppendLearnedMappingsAsync(IReadOnlyList<LearnedMapping> mappings, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<AliasChange>> UpdateLearnedGlossaryAsync(Func<LearnedGlossary, IReadOnlyList<AliasChange>> update, CancellationToken cancellationToken = default)
     {
         lock (_gate)
         {
-            LearnedGlossaryMerge.Append(_learned, mappings);
+            var glossary = JsonSerializer.Deserialize<LearnedGlossary>(_learned, CanonicalJson.Options)!.Upgrade();
+            var changes = update(glossary);
+            _learned = JsonSerializer.Serialize(glossary, CanonicalJson.Options);
+            return Task.FromResult(changes);
         }
-
-        return Task.CompletedTask;
     }
 
     internal static FormatIndexEntry IndexEntry(CarrierFormat f) =>
@@ -173,20 +179,32 @@ public sealed class BlobFormatRegistry(BlobContainerClient container) : IFormatR
 
     public async Task PublishAsync(CarrierFormat format, CancellationToken cancellationToken = default)
     {
+        var json = FormatJson.Write(format);
         try
         {
-            await container.GetBlobClient($"{format.FormatId}/{format.Version}.json").UploadAsync(BinaryData.FromString(FormatJson.Write(format)),
+            await container.GetBlobClient($"{format.FormatId}/{format.Version}.json").UploadAsync(BinaryData.FromString(json),
                 new BlobUploadOptions { Conditions = new BlobRequestConditions { IfNoneMatch = ETag.All }, HttpHeaders = Json }, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (RequestFailedException e) when (e.Status is 409 or 412)
         {
-            throw new FormatAlreadyPublishedException(format.Ref);
+            // Brief 30 item 36: the version blob is written before the index. A publish whose index update failed left it unindexed (invisible
+            // to matching); the same spec published again resumes the index write. A different spec under that version is still refused.
+            var indexed = (await ReadIndexAsync(cancellationToken).ConfigureAwait(false)).Index.Any(x => x.FormatId == format.FormatId && x.Version == format.Version);
+            if (indexed || await ReadTextAsync($"{format.FormatId}/{format.Version}.json", cancellationToken).ConfigureAwait(false) != json)
+            {
+                throw new FormatAlreadyPublishedException(format.Ref);
+            }
         }
 
         for (var attempt = 0; ; attempt++)
         {
             var (index, etag) = await ReadIndexAsync(cancellationToken).ConfigureAwait(false);
+            if (index.Any(x => x.FormatId == format.FormatId && x.Version == format.Version))
+            {
+                return; // a concurrent resume indexed it
+            }
+
             index.Add(InMemoryFormatRegistry.IndexEntry(format));
             try
             {
@@ -241,7 +259,7 @@ public sealed class BlobFormatRegistry(BlobContainerClient container) : IFormatR
         try
         {
             var content = await container.GetBlobClient(LearnedGlossaryBlob).DownloadContentAsync(cancellationToken).ConfigureAwait(false);
-            return content.Value.Content.ToObjectFromJson<LearnedGlossary>(CanonicalJson.Options) ?? new LearnedGlossary();
+            return (content.Value.Content.ToObjectFromJson<LearnedGlossary>(CanonicalJson.Options) ?? new LearnedGlossary()).Upgrade();
         }
         catch (RequestFailedException e) when (e.Status == 404)
         {
@@ -249,8 +267,17 @@ public sealed class BlobFormatRegistry(BlobContainerClient container) : IFormatR
         }
     }
 
-    public Task AppendLearnedMappingsAsync(IReadOnlyList<LearnedMapping> mappings, CancellationToken cancellationToken = default) =>
-        GuardedUpdateAsync(LearnedGlossaryBlob, () => new LearnedGlossary(), g => LearnedGlossaryMerge.Append(g, mappings), cancellationToken);
+    public async Task<IReadOnlyList<AliasChange>> UpdateLearnedGlossaryAsync(Func<LearnedGlossary, IReadOnlyList<AliasChange>> update, CancellationToken cancellationToken = default)
+    {
+        IReadOnlyList<AliasChange> changes = [];
+        await GuardedUpdateAsync(LearnedGlossaryBlob, () => new LearnedGlossary(), g =>
+        {
+            var upgraded = g.Upgrade();
+            (g.SidecarVersion, g.Mappings) = (upgraded.SidecarVersion, upgraded.Mappings);
+            changes = update(g); // a retry after an ETag conflict re-applies the step to the newer glossary
+        }, cancellationToken).ConfigureAwait(false);
+        return changes;
+    }
 
     private const string LearnedGlossaryBlob = "glossary-learned.json";
 

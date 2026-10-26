@@ -33,6 +33,31 @@ public static class Carriers
 
     public static readonly CarrierProfile[] All = [SyntheticMutual, FictionalCasualty, ImaginaryIndemnity, NotionalExchange, PlaceholderAssurance];
 
+    // Brief 19 (ADR 0018) construct carriers, generated only by the constructs plan (corpus-gen 0.4.0 --constructs).
+    public static readonly CarrierProfile HypotheticalMutual = new("c6", "Hypothetical Mutual Casualty", "two-line-records", "Synthetic Worker", 7, 1,
+        (year, n) => $"HMC-{year % 100:00}{n:00}", (year, seq) => $"HM{year % 100:00}{seq:0000}");
+
+    public static readonly CarrierProfile SpecimenIndemnity = new("c7", "Specimen Indemnity Co.", "claim-per-table", "Synthetic Employee", 9, 1,
+        (year, n) => $"SIC-WC-{year % 100:00}{n:0}", (year, seq) => (seq % 3) switch
+        {
+            // Brief 20 §2 (corpus-gen 0.6.0): three claim-number shapes in one run, so a pattern learned from one example fails.
+            1 => $"SPC-{year % 100:00}-{seq:00000}",
+            2 => $"SPC{year % 100:00}{seq:000000}",
+            _ => $"WC{year % 100:00}-{seq:0000}-A",
+        });
+
+    public static readonly CarrierProfile IllustrativeComp = new("c8", "Illustrative Comp Assurance", "stacked-columns", "Synthetic Claimant", 1, 1,
+        (year, n) => $"ICA-{year}-{n:00}", (year, seq) => $"IC{year % 100:00}{seq:00000}");
+
+    public static readonly CarrierProfile SampleComposite = new("c9", "Sample Composite Mutual", "csv-composite", "Synthetic Party", 4, 1,
+        (year, n) => $"SCM-WC-{year}{n:0}", (year, seq) => $"SC{year % 100:00}{seq:000000}");
+
+    // Brief 22 Answers 1 (corpus v5): measures as rows, one row per measure under component columns.
+    public static readonly CarrierProfile ExemplarCasualty = new("c10", "Exemplar Casualty Mutual", "measures-rows", "Synthetic Worker", 6, 1,
+        (year, n) => $"ECM-WC-{year % 100:00}{n:00}", (year, seq) => $"EC{year % 100:00}{seq:00000}");
+
+    public static readonly CarrierProfile[] Constructs = [HypotheticalMutual, SpecimenIndemnity, IllustrativeComp, SampleComposite, ExemplarCasualty];
+
     /// <summary>Carriers whose format is in the registry before the run (seen); the others are first-seen templates.</summary>
     public static readonly string[] Seen = [SyntheticMutual.Key];
 }
@@ -48,6 +73,30 @@ public sealed class TruthFactory(Random random)
 
     private static readonly string[] OtherStates = ["NV", "AZ", "OR", "WA"];
     private static readonly string[] OtherLines = ["GL", "AUTO"];
+
+    /// <summary>
+    /// Brief 23 §2 (ADR 0020 amendment): rows of another line of business are kept, not claims. The printed run lists them
+    /// among its claims; the truth moves them to the period's keptRows (subtotals, which cover every line, are unchanged).
+    /// </summary>
+    public static void KeepOtherLines(LossRunDocument truth)
+    {
+        foreach (var period in truth.PolicyPeriods)
+        {
+            var other = period.Claims.Where(c => c.LineOfBusiness is { } line && line is not ("WC" or "EL")).ToList();
+            if (other.Count == 0)
+            {
+                continue;
+            }
+
+            foreach (var claim in other)
+            {
+                claim.KeptReason = $"line of business: {(claim.LineOfBusiness == "GL" ? "general liability" : "auto")} (line \"{claim.LineOfBusiness}\")";
+            }
+
+            period.Claims = [.. period.Claims.Except(other)];
+            period.KeptRows = other;
+        }
+    }
 
     public LossRunDocument Create(CarrierProfile carrier, string documentId, IReadOnlyCollection<string> strata, int minClaims = 5, int maxClaims = 60)
     {
@@ -270,9 +319,9 @@ public sealed class TruthFactory(Random random)
         {
             var ct = rng.NextDouble() < 0.12;
             claim.CumulativeTrauma = ct;
-            claim.NatureOfInjury = new CodedValue { Code = ct ? CtNatures[rng.Next(CtNatures.Length)] : Natures[rng.Next(Natures.Length)], CodeSystem = "WCIO" };
-            claim.CauseOfInjury = new CodedValue { Code = ct ? CtCauses[rng.Next(CtCauses.Length)] : Causes[rng.Next(Causes.Length)], CodeSystem = "WCIO" };
-            claim.PartOfBody = new CodedValue { Code = Bodies[rng.Next(Bodies.Length)], CodeSystem = "WCIO" };
+            claim.NatureOfInjury = new CodedValue { Code = ct ? CtNatures[rng.Next(CtNatures.Length)] : Natures[rng.Next(Natures.Length)], CodeSystem = "WCIO-Nature" };
+            claim.CauseOfInjury = new CodedValue { Code = ct ? CtCauses[rng.Next(CtCauses.Length)] : Causes[rng.Next(Causes.Length)], CodeSystem = "WCIO-Cause" };
+            claim.PartOfBody = new CodedValue { Code = Bodies[rng.Next(Bodies.Length)], CodeSystem = "WCIO-PartOfBody" };
             claim.AccidentDescription = ct ? "Cumulative trauma - repetitive keyboard and assembly work" : Descriptions[rng.Next(Descriptions.Length)];
             claim.LitigationFlag = rng.NextDouble() < 0.10;
             var indemnity = claim.ClaimType == ClaimType.Indemnity;

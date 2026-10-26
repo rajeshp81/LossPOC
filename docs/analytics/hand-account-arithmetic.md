@@ -4,6 +4,8 @@ The expected values in `src/web/packages/metrics/test/hand-account.json` were wo
 
 Included claims are A–G (H is GL, so it is excluded). Policy years: A–D in 2022, E–G in 2023.
 
+**Counts:** 7 claims; G is flagged `reportOnly` (catalog 1.3.0, brief 22 Answers 4), so **claims with financials** = 6 (A–F). The flag changes no other metric.
+
 **Money (claim A–G incurred):**
 - A $56,000 · B $150,000 · C $2,000 · D $480,000 · E $1,000 · F $60,000 · G $3,500.
 - **Total** = $752,500. Paid = $512,500; reserves = $240,000.

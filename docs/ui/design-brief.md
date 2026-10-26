@@ -97,7 +97,7 @@ Global frame: 56px left nav rail (`ink` background, icons + labels, collapsible 
 
 ### 5.3 Review queue
 - Two tabs: *Documents needing review* and *Confirm new formats* (`ReviewItem.kind`). Rows: reasons as plain words, RoutingBadge, opened time, claim count.
-- Detail: SourceViewer + ClaimsTable with failing cells outlined in `fail`; override form (new value, required rationale; `FieldOverride`); actions *Accept extracted values*, *Save overrides*, *Reject document*; "Apply this mapping to future <carrier> documents" (`promoteToFormat`). The audit entry preview is shown before saving; after saving, the AuditTrail row appears with the ledger lock icon.
+- Detail: SourceViewer + ClaimsTable with failing cells outlined in `fail`; override form (new value, required rationale; `FieldOverride`); actions by state (brief 24 step 4): nothing changed → *Accept extracted values* (on a new format: *Confirm format and approve document*, with *Approve document only*), *Reject document*; something staged or typed → *Save changes and approve*, *Reset changes* (Undo for 5 s), *Reject document*. Typed text survives selecting another cell (a *Draft* chip on the cell) and leaving the screen with it asks first. "Also apply this document's format to future <carrier> documents" (`promoteToFormat`) only on document-review items whose document has a format, never sent with a reject. The audit entry preview is shown before saving; after saving, the AuditTrail row appears with the ledger lock icon.
 
 ### 5.4 Analytics (one quote)
 - Filter bar: policy years, injury type, body part, class code, jurisdiction (CA / other), CT only.

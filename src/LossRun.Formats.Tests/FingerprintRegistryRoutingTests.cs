@@ -132,7 +132,7 @@ public class RegistryTests
 
         Assert.Equal(2, (await registry.GetAsync("synthetic-mutual-pdf"))!.Version);
         Assert.Equal(1, (await registry.GetAsync("synthetic-mutual-pdf", 1))!.Version);
-        Assert.Equal(4, (await registry.GetIndexAsync()).Count);
+        Assert.Equal(5, (await registry.GetIndexAsync()).Count); // + csv-dated (brief 25 Answers 3)
     }
 
     [Fact]
@@ -174,7 +174,7 @@ public class RegistryTests
             Assert.True(schema.Evaluate(written).IsValid, file + " (re-serialized)");
         }
 
-        Assert.Equal(6, (await (await Graphs.RegistryAsync(maxVersion: null)).GetIndexAsync()).Count); // synthetic-mutual-pdf v1–v3 and v5, csv, xlsx
+        Assert.Equal(7, (await (await Graphs.RegistryAsync(maxVersion: null)).GetIndexAsync()).Count); // synthetic-mutual-pdf v1–v3 and v5, csv, csv-dated, xlsx
     }
 }
 

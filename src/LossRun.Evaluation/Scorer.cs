@@ -27,12 +27,14 @@ public static class Scorer
         ["claim.claimNumber", "claim.dateOfInjury", "claim.indemnity.paid", "claim.indemnity.reserve", "claim.medical.paid", "claim.medical.reserve"];
 
     /// <param name="PreFillFields">Printed values of Review documents scored against the reviewer's pre-fill (08 Answers 1).</param>
+    /// <param name="TruthVersion">Brief 31 Answers 2: the generator (or import) version of the truth scored against, with its seed; it can differ from the run's corpus (a re-score).</param>
     public sealed record Scored(IReadOnlyList<FieldObservation> Fields, IReadOnlyList<DocOutcome> Docs, ClassificationCounts Classification, RunMetadata? Run,
-        IReadOnlyList<FieldObservation>? PreFillFields = null);
+        IReadOnlyList<FieldObservation>? PreFillFields = null, string? TruthVersion = null);
 
     public sealed record ClassificationCounts(int TruePositive, int FalsePositive, int FalseNegative, int TrueNegative, int Bundles, int BundleSplitsExact);
 
-    public static int Run(string corpusDir, string resultsDir, string outDir, int bootstrap)
+    /// <param name="allFields">Brief 31 item 2: also write <c>studies/all-fields.md</c> (every compared field, every wrong delivered value).</param>
+    public static int Run(string corpusDir, string resultsDir, string outDir, int bootstrap, bool allFields = false)
     {
         var scored = Score(corpusDir, resultsDir);
         Directory.CreateDirectory(outDir);
@@ -61,6 +63,12 @@ public static class Scorer
         File.WriteAllText(Path.Combine(outDir, "deck-table.md"), imported ? ForImport(Report.DeckMarkdown(report)) : Report.DeckMarkdown(report));
         Report.WriteCsv(outDir, scored, bootstrap);
         Console.WriteLine($"scored {scored.Docs.Count} documents, {scored.Fields.Count} field values → {outDir}");
+        if (allFields)
+        {
+            var wrong = AllFieldsStudy.Write(scored, outDir);
+            Console.WriteLine($"all-fields study: {wrong} wrong delivered value(s) → {Path.Combine(outDir, "studies", AllFieldsStudy.FileName)}");
+        }
+
         return 0;
     }
 
@@ -91,8 +99,7 @@ public static class Scorer
                 continue;
             }
 
-            var predicted = entry.InputType == InputTypes.Zip ? Package(result.Documents)
-                : result.Documents.FirstOrDefault(d => d.FirstPage is null || d.FirstPage <= truth.LossRunSegment.EndPage && (d.LastPage ?? int.MaxValue) >= truth.LossRunSegment.StartPage);
+            var predicted = Predicted(entry, truth, result.Documents);
             // First-seen = no known format matched on arrival (fingerprint miss, nothing recovered), whether or not a learn ran
             // (08b: narrative documents no longer attempt a learn but are still not a recurring template).
             var template = Carriers.Seen.Contains(entry.Carrier) ? "seen" : predicted?.FingerprintTier is null or "miss" ? "first-seen" : "unseen-repeat";
@@ -155,7 +162,8 @@ public static class Scorer
                 result.Documents.Sum(d => d.ModelCalls), entry.Layout, predicted?.Reasons.FirstOrDefault()));
         }
 
-        return new Scored(fields, docs, new ClassificationCounts(tp, fp, fn, tn, bundles, splits), run, preFill);
+        return new Scored(fields, docs, new ClassificationCounts(tp, fp, fn, tn, bundles, splits), run, preFill,
+            manifest.Seed is { } truthSeed ? $"{manifest.GeneratorVersion} seed {truthSeed}" : manifest.GeneratorVersion);
     }
 
     /// <summary>An imported archive is not the synthetic corpus: the title says so, and the synthetic-corpus caveat goes.</summary>
@@ -183,6 +191,16 @@ public static class Scorer
     /// A ZIP package's loss runs scored as one document (brief 14): an imported archive's package holds several loss runs,
     /// and its truth is every claim of the package. It goes to Review if any part does; values come from every part.
     /// </summary>
+    /// <summary>
+    /// The extraction scored against a document's truth: every extracted part overlapping the truth's loss-run pages, merged.
+    /// Brief 22 follow-up (corpus v5 c10-005): the classifier split one run into three loss-run segments and only the first
+    /// was scored, so a document whose other two segments were in review counted as delivered. One part in review now makes
+    /// the document review, as for a ZIP package.
+    /// </summary>
+    internal static ExtractedDocument? Predicted(ManifestEntry entry, TruthRecord truth, IReadOnlyList<ExtractedDocument> documents) =>
+        entry.InputType == InputTypes.Zip ? Package(documents)
+            : Package([.. documents.Where(d => d.FirstPage is null || d.FirstPage <= truth.LossRunSegment.EndPage && (d.LastPage ?? int.MaxValue) >= truth.LossRunSegment.StartPage)]);
+
     internal static ExtractedDocument? Package(IReadOnlyList<ExtractedDocument> parts)
     {
         if (parts.Count <= 1)
@@ -239,8 +257,7 @@ public static class Scorer
         var predPeriods = predNode is null ? [] : Array(predNode, "policyPeriods");
         foreach (var tPeriod in truthPeriods)
         {
-            var number = Text(tPeriod["policyNumber"]);
-            var pPeriod = predPeriods.FirstOrDefault(p => CanonicalComparer.Default.Compare(FieldKind.ShortText, number, Text(p["policyNumber"])).Match);
+            var pPeriod = MatchPeriod(tPeriod, predPeriods);
             foreach (var field in truth.Printed.PeriodFields)
             {
                 Observe("period", field, Get(tPeriod, field), pPeriod is null ? null : Get(pPeriod, field), pPeriod is null);
@@ -286,6 +303,25 @@ public static class Scorer
         return (docFields, matched, predClaims.Count, truthClaims.Count, predPeriods.Count);
     }
 
+    /// <summary>
+    /// Aligns a truth period to a predicted one: by policy number; for periods without one (summary-only runs report by
+    /// fiscal or report year, ADR 0017), by printed label, then by effective date.
+    /// </summary>
+    internal static JsonObject? MatchPeriod(JsonObject truthPeriod, List<JsonObject> predicted)
+    {
+        var number = Text(truthPeriod["policyNumber"]);
+        if (number is not null)
+        {
+            return predicted.FirstOrDefault(p => CanonicalComparer.Default.Compare(FieldKind.ShortText, number, Text(p["policyNumber"])).Match);
+        }
+
+        var label = Text(truthPeriod["periodLabel"]);
+        var effective = Text(truthPeriod["effectiveDate"]);
+        return (label is null ? null : predicted.FirstOrDefault(p => CanonicalComparer.Default.Compare(FieldKind.ShortText, label, Text(p["periodLabel"])).Match))
+            ?? (effective is null ? null : predicted.FirstOrDefault(p => Text(p["policyNumber"]) is null && Text(p["effectiveDate"]) == effective))
+            ?? predicted.FirstOrDefault(p => CanonicalComparer.Default.Compare(FieldKind.ShortText, null, Text(p["policyNumber"])).Match);
+    }
+
     // ------------------------------------------------------------------ value access and kinds
 
     private static List<JsonObject> Array(JsonObject node, string name) => (node[name] as JsonArray ?? []).OfType<JsonObject>().ToList();
@@ -314,6 +350,10 @@ public static class Scorer
         "claimNumber" => FieldKind.ClaimNumber,
         "status" or "claimType" => FieldKind.Enum,
         "claimCount" or "openCount" or "closedCount" => FieldKind.Integer,
+        "noLossesStatement" or "litigationFlag" or "cumulativeTrauma" or "reportOnly" => FieldKind.Boolean,
+        // Brief 31 item 2: money outside the paid/reserve/incurred triplets is money too ("747.90" and "747.9" are one amount).
+        "recoverySubrogation" or "netIncurred" => FieldKind.Currency,
+        _ when field.StartsWith("recoveries.", StringComparison.Ordinal) => FieldKind.Currency,
         _ when field.EndsWith("Date", StringComparison.Ordinal) || field is "dateOfInjury" or "dateReported" or "dateClosed" => FieldKind.Date,
         _ when field.EndsWith(".paid", StringComparison.Ordinal) || field.EndsWith(".reserve", StringComparison.Ordinal) || field.EndsWith(".incurred", StringComparison.Ordinal)
             => FieldKind.Currency,

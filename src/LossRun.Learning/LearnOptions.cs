@@ -12,6 +12,9 @@ public sealed record LearnOptions
     public required string DeltaDeployment { get; init; }
     public string? DeltaModelVersion { get; init; }
 
+    /// <summary>When a learned glossary alias becomes active without a reviewer (ADR 0019; brief 29: config/alias-policy.json, 5 documents across 3 learned formats).</summary>
+    public LossRun.Formats.AliasPolicy AliasPolicy { get; init; } = LossRun.Formats.AliasPolicy.Default;
+
     /// <summary>Versioned with the prompt text; recorded on every learned spec and usage event.</summary>
     public string PromptVersion { get; init; } = PromptBuilder.Version;
 
@@ -37,21 +40,33 @@ public sealed record LearnOptions
     public string? EmbeddingModel { get; init; }
 
     /// <summary>config/models.json (embedded), overridden by LOSSRUN_* environment variables.</summary>
-    public static LearnOptions FromConfiguration()
+    public static LearnOptions FromConfiguration() => FromConfiguration(Environment.GetEnvironmentVariable);
+
+    /// <summary>config/models.json (embedded), overridden by the variables <paramref name="environment"/> returns.</summary>
+    public static LearnOptions FromConfiguration(Func<string, string?> environment)
     {
         using var stream = typeof(LearnOptions).Assembly.GetManifestResourceStream("LossRun.Learning.models.json")
             ?? throw new InvalidOperationException("Embedded config/models.json is missing.");
         var config = System.Text.Json.JsonDocument.Parse(stream).RootElement;
-        string Value(string env, string key) => Environment.GetEnvironmentVariable(env) is { Length: > 0 } v ? v : config.GetProperty(key).GetString()!;
+        string Value(string env, string key) => environment(env) is { Length: > 0 } v ? v : config.GetProperty(key).GetString()!;
+
+        // Brief 35 §7: a model named by the environment without its version takes the version config/models.json lists for it.
+        string Version(string modelEnv, string versionEnv, string modelKey, string versionKey) =>
+            environment(versionEnv) is { Length: > 0 } v ? v
+            : environment(modelEnv) is { Length: > 0 } model && model != config.GetProperty(modelKey).GetString()
+                && config.TryGetProperty("modelVersions", out var versions) && versions.TryGetProperty(model, out var listed) ? listed.GetString()!
+            : config.GetProperty(versionKey).GetString()!;
         return new LearnOptions
         {
             LearnDeployment = Value("LOSSRUN_LEARN_MODEL", "learnModel"),
-            LearnModelVersion = Value("LOSSRUN_LEARN_MODEL_VERSION", "learnModelVersion"),
+            LearnModelVersion = Version("LOSSRUN_LEARN_MODEL", "LOSSRUN_LEARN_MODEL_VERSION", "learnModel", "learnModelVersion"),
             DeltaDeployment = Value("LOSSRUN_DELTA_MODEL", "deltaModel"),
-            DeltaModelVersion = Value("LOSSRUN_DELTA_MODEL_VERSION", "deltaModelVersion"),
+            DeltaModelVersion = Version("LOSSRUN_DELTA_MODEL", "LOSSRUN_DELTA_MODEL_VERSION", "deltaModel", "deltaModelVersion"),
             EmbeddingModel = Value("LOSSRUN_EMBEDDING_MODEL", "embeddingModel"),
-            IncludePageImage = Environment.GetEnvironmentVariable("LOSSRUN_LEARN_PAGE_IMAGE") is "1" or "true",
-            MaxIterations = config.TryGetProperty("maxIterations", out var budget) && budget.TryGetProperty("pdf", out var pdf) ? pdf.GetInt32() : 3,
+            IncludePageImage = environment("LOSSRUN_LEARN_PAGE_IMAGE") is "1" or "true",
+            // LOSSRUN_LEARN_MAX_ITERATIONS overrides the PDF budget for one run (brief 17: a re-run inside a spend cap).
+            MaxIterations = environment("LOSSRUN_LEARN_MAX_ITERATIONS") is { Length: > 0 } cap ? int.Parse(cap, System.Globalization.CultureInfo.InvariantCulture)
+                : config.TryGetProperty("maxIterations", out var budget) && budget.TryGetProperty("pdf", out var pdf) ? pdf.GetInt32() : 3,
             MaxIterationsSpreadsheet = config.TryGetProperty("maxIterations", out var budget2) && budget2.TryGetProperty("spreadsheet", out var sheet) ? sheet.GetInt32() : null,
         };
     }

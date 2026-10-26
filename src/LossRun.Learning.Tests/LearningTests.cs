@@ -90,7 +90,7 @@ public class ModelSchemaTests
     {
         Assert.True(PromptBuilder.StaticPrefix.Length / 4 >= 1024, $"prefix ≈ {PromptBuilder.StaticPrefix.Length / 4} tokens");
         Assert.Same(PromptBuilder.StaticPrefix, PromptBuilder.StaticPrefix);
-        Assert.Contains("carrier-format-0.2.0", PromptBuilder.StaticPrefix);
+        Assert.Contains("carrier-format-0.5.0", PromptBuilder.StaticPrefix);
         Assert.DoesNotContain(Graphs.Second().DocumentId, PromptBuilder.StaticPrefix);
     }
 }
@@ -131,7 +131,7 @@ public class LearnLoopTests
         var schema = JsonSchema.FromText(File.ReadAllText(Graphs.File("schema", "carrier-format.schema.json")));
         var result = schema.Evaluate(JsonNode.Parse(FormatJson.Write(outcome.Spec!)), new EvaluationOptions { OutputFormat = OutputFormat.List });
         Assert.True(result.IsValid, string.Join("; ", result.Details.Where(d => d.HasErrors).SelectMany(d => d.Errors!.Select(e => $"{d.InstanceLocation}: {e.Value}"))));
-        Assert.Equal("carrier-format-0.2.0", outcome.Spec!.SpecSchema);
+        Assert.Equal("carrier-format-0.5.0", outcome.Spec!.SpecSchema);
     }
 
     [Fact]
@@ -195,21 +195,28 @@ public class LearnLoopTests
     }
 
     [Fact]
-    public async Task Learned_mappings_append_to_the_sidecar_and_resolve_after_the_seed()
+    public async Task Learned_mappings_become_candidate_aliases_that_resolve_only_once_active()
     {
+        // ADR 0019: a verified learn records a candidate (never used); a second format adds evidence; a reviewer activates it.
         var registry = new InMemoryFormatRegistry();
         await Learner(FakeLearnModel.Sequence(Graphs.SecondProposal), registry).LearnAsync(new LearnRequest(Graphs.Second(), "run"));
 
         var learned = (await registry.GetLearnedGlossaryAsync()).Mappings;
-        Assert.Contains(learned, m => m.Header == "Accident Dt" && m.CanonicalField == "claim.dateOfInjury" && m.FormatId == "fictional-casualty-group-pdf");
+        var accident = Assert.Single(learned, m => m.Header == "Accident Dt" && m.CanonicalField == "claim.dateOfInjury" && m.FormatId == "fictional-casualty-group-pdf");
+        Assert.Equal((AliasStatus.Candidate, 1, "learn"), (accident.Status, accident.Evidence.Count, accident.Evidence[0].Route));
         Assert.DoesNotContain(learned, m => m.Header == "Claim No"); // the seed already resolves it
-        Assert.Null(CanonicalData.Glossary.ResolveHeader("Accident Dt"));
-        var glossary = CanonicalData.Glossary.WithLearned(learned);
-        Assert.Equal(("claim.dateOfInjury", "learned"), (glossary.ResolveHeader("accident dt")?.Field, glossary.ResolveHeader("accident dt")?.Method));
-        Assert.Equal("alias", glossary.ResolveHeader("Claim No")?.Method); // seed first
+        Assert.Null(CanonicalData.Glossary.WithLearned(learned).ResolveHeader("Accident Dt")); // a candidate is never used
 
         await Learner(FakeLearnModel.Sequence(Graphs.SecondProposal), registry).LearnAsync(new LearnRequest(Graphs.SecondScanned(), "run-2"));
-        Assert.Equal(learned.Count + learned.Count, (await registry.GetLearnedGlossaryAsync()).Mappings.Count); // second format id, appended
+        var after = (await registry.GetLearnedGlossaryAsync()).Mappings;
+        Assert.Equal(learned.Count, after.Count); // one alias per header and field: the second format adds evidence
+        Assert.Equal((AliasStatus.Candidate, 2, 2), (after.Single(m => m.Header == "Accident Dt").Status, after.Single(m => m.Header == "Accident Dt").DistinctDocuments,
+            after.Single(m => m.Header == "Accident Dt").DistinctFormats));
+
+        await registry.UpdateLearnedGlossaryAsync(g => AliasLifecycle.Review(g, [new AliasDecision("Accident Dt", "claim.dateOfInjury", AliasDecision.Accept)], "uw-1", DateTimeOffset.UtcNow));
+        var glossary = await registry.GlossaryAsync();
+        Assert.Equal(("claim.dateOfInjury", "learned"), (glossary.ResolveHeader("accident dt")?.Field, glossary.ResolveHeader("accident dt")?.Method));
+        Assert.Equal("alias", glossary.ResolveHeader("Claim No")?.Method); // seed first
     }
 
     [Fact]
@@ -600,7 +607,8 @@ public class SpecLintTests
         fields.Add(JsonNode.Parse("""{"target":"document.jurisdictionState","locator":{"type":"const","value":"California"},"reason":"assumed"}"""));
         fields.Single(f => f!["target"]!.GetValue<string>() == "document.expenseTreatment")!["locator"]!["value"] = "mergedIntoMedical";
         fields.Single(f => f!["target"]!.GetValue<string>() == "document.insuredName")!["locator"]!["pattern"] = @"Named Insured:\s*(?<value>.+?)(?:\s*$)";
-        proposal["columnMap"]!.AsArray().Add(JsonNode.Parse("""{"source":"Claims","target":"period.subtotals.claimCount","normalizer":{"type":"integer"}}"""));
+        // period.subtotals.claimCount is a valid total-row target since ADR 0017; a bare period count is still not a path.
+        proposal["columnMap"]!.AsArray().Add(JsonNode.Parse("""{"source":"Claims","target":"period.claimCount","normalizer":{"type":"integer"}}"""));
         proposal["derivedRules"]!.AsArray().Add(JsonNode.Parse("""{"target":"claim.total.incurred","sum":["indemnity.paid"],"when":"absent","appliesTo":["claim"]}"""));
         var spec = ModelSchema.ToSpec(proposal.ToJsonString(), s => { s.FormatId = "candidate"; s.Version = 1; s.FileKind = "pdf"; });
 
@@ -609,7 +617,7 @@ public class SpecLintTests
         Assert.Contains(issues, i => i.Contains("document.jurisdictionState is declared as a constant", StringComparison.Ordinal));
         Assert.Contains(issues, i => i.Contains("expenseTreatment is \"mergedIntoMedical\"", StringComparison.Ordinal));
         Assert.Contains(issues, i => i.Contains("document.insuredName captured", StringComparison.Ordinal));
-        Assert.Contains(issues, i => i.Contains("period.subtotals.claimCount", StringComparison.Ordinal));
+        Assert.Contains(issues, i => i.Contains("period.claimCount", StringComparison.Ordinal));
         Assert.Contains(issues, i => i.Contains("derivedRules path \"claim.total.incurred\"", StringComparison.Ordinal));
         Assert.Empty(SpecVerifier.Verify(Graphs.Second(), ModelSchema.ToSpec(Graphs.SecondProposal, s => { s.FormatId = "candidate"; s.Version = 1; s.FileKind = "pdf"; })).Issues);
     }

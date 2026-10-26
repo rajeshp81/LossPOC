@@ -7,13 +7,13 @@
 # dead-lettered to Blob. The quote system is a mock Function App shaped like Guidewire Cloud API
 # (docs/analytics/underwriter-analytics.md Key Question 6).
 
-resource "azurerm_resource_provider_registration" "load_testing" {
-  name = "Microsoft.LoadTestService"
-}
+# Microsoft.LoadTestService registration: providers.tf / versions.tf (brief 30 item 25).
 
 # ------------------------------------------------------------------ Service Bus
 
 resource "azurerm_servicebus_namespace" "poc" {
+  count = local.integration_on ? 1 : 0 # brief 24: removed while hibernated
+
   name                = local.names.service_bus
   resource_group_name = azurerm_resource_group.poc.name
   location            = azurerm_resource_group.poc.location
@@ -24,8 +24,10 @@ resource "azurerm_servicebus_namespace" "poc" {
 }
 
 resource "azurerm_servicebus_queue" "quote_commands" {
+  count = local.integration_on ? 1 : 0
+
   name         = var.quote_command_queue
-  namespace_id = azurerm_servicebus_namespace.poc.id
+  namespace_id = azurerm_servicebus_namespace.poc[0].id
 
   requires_session                        = true  # SessionId = quoteId: commands for one quote arrive in order
   requires_duplicate_detection            = true  # MessageId = outbox id: a re-published command is dropped
@@ -39,6 +41,8 @@ resource "azurerm_servicebus_queue" "quote_commands" {
 # ------------------------------------------------------------------ Event Grid
 
 resource "azurerm_eventgrid_topic" "poc" {
+  count = local.integration_on ? 1 : 0 # brief 24: removed while hibernated
+
   name                = local.names.event_grid
   resource_group_name = azurerm_resource_group.poc.name
   location            = azurerm_resource_group.poc.location
@@ -58,19 +62,21 @@ resource "azurerm_storage_container" "eventgrid_deadletter" {
 }
 
 resource "azurerm_role_assignment" "eventgrid_deadletter" {
+  count = local.integration_on ? 1 : 0
+
   scope                = azurerm_storage_account.poc.id
   role_definition_name = "Storage Blob Data Contributor"
-  principal_id         = azurerm_eventgrid_topic.poc.identity[0].principal_id
+  principal_id         = azurerm_eventgrid_topic.poc[0].identity[0].principal_id
   principal_type       = "ServicePrincipal"
 }
 
 # The mock subscribes to every lossrun.* event. Created after the mock's code is deployed (the CloudEvents webhook
 # handshake is an OPTIONS request to the endpoint), so it sits behind a flag for the first apply.
 resource "azurerm_eventgrid_event_subscription" "quote_mock" {
-  count = var.quote_mock_subscription ? 1 : 0
+  count = var.quote_mock_subscription && local.integration_on ? 1 : 0
 
   name                  = "quote-system-mock"
-  scope                 = azurerm_eventgrid_topic.poc.id
+  scope                 = azurerm_eventgrid_topic.poc[0].id
   event_delivery_schema = "CloudEventSchemaV1_0"
 
   webhook_endpoint {
@@ -115,12 +121,60 @@ resource "azurerm_service_plan" "quote_mock" {
   tags                = local.tags
 }
 
+# Brief 25: the mock quote system calls the loss-run API (GET quote payload and upload manifests) to fill its
+# loss-information page. Its own Basic user, generated here, lives only in Key Vault (and the remote state).
+resource "random_password" "quote_system_api" {
+  length  = 24
+  special = false
+}
+
+resource "azurerm_key_vault_secret" "quote_system_api_credential" {
+  name         = "quote-system-api-credential"
+  key_vault_id = azurerm_key_vault.poc.id
+  value        = "quotesystem:${random_password.quote_system_api.result}"
+  content_type = "name:password (HTTP Basic, the mock quote system's service user)"
+
+  depends_on = [azurerm_role_assignment.user_kv_secrets_officer]
+}
+
+# The API's address for the mock, through Key Vault: the API's settings already name the mock, so the mock's settings cannot
+# name the API resource without a cycle; its reference is built from the vault URI and this fixed secret name instead.
+resource "azurerm_key_vault_secret" "quote_system_api_base" {
+  name         = "quote-system-api-base"
+  key_vault_id = azurerm_key_vault.poc.id
+  value        = "https://${azurerm_function_app_flex_consumption.poc.default_hostname}/api/v1"
+  content_type = "URL of the loss-run API, for the mock quote system"
+
+  depends_on = [azurerm_role_assignment.user_kv_secrets_officer]
+}
+
+# Brief 30 item 50: outside the POC the mock reads only its two secrets (per-secret scope), not the whole vault.
+resource "azurerm_role_assignment" "quote_mock_kv" {
+  for_each = local.org_posture ? {
+    api_base       = azurerm_key_vault_secret.quote_system_api_base.resource_versionless_id
+    api_credential = azurerm_key_vault_secret.quote_system_api_credential.resource_versionless_id
+    } : {
+    vault = azurerm_key_vault.poc.id
+  }
+
+  scope                = each.value
+  role_definition_name = "Key Vault Secrets User"
+  principal_id         = azurerm_function_app_flex_consumption.quote_mock.identity[0].principal_id
+}
+
+moved {
+  from = azurerm_role_assignment.quote_mock_kv
+  to   = azurerm_role_assignment.quote_mock_kv["vault"]
+}
+
 locals {
   quote_mock_settings = {
     "AzureWebJobsStorage__accountName"          = azurerm_storage_account.poc.name
     "APPLICATIONINSIGHTS_AUTHENTICATION_STRING" = "Authorization=AAD"
     "Storage__BlobEndpoint"                     = azurerm_storage_account.poc.primary_blob_endpoint
     "QuoteSystem__Container"                    = "quote-system-mock"
+    "LossRunApi__BaseUrl"                       = "@Microsoft.KeyVault(SecretUri=${azurerm_key_vault.poc.vault_uri}secrets/quote-system-api-base/)"
+    "LossRunApi__Credential"                    = "@Microsoft.KeyVault(SecretUri=${azurerm_key_vault_secret.quote_system_api_credential.versionless_id})"
   }
 }
 
@@ -158,13 +212,18 @@ resource "azurerm_function_app_flex_consumption" "quote_mock" {
 }
 
 resource "azurerm_role_assignment" "quote_mock" {
-  for_each = {
-    "Storage Blob Data Owner"      = azurerm_storage_account.poc.id # host storage + its record store
-    "Monitoring Metrics Publisher" = azurerm_application_insights.poc.id
-  }
+  for_each = merge(
+    { "Monitoring Metrics Publisher" = azurerm_application_insights.poc.id },
+    # Host storage + its record store. Brief 30 item 50: outside the POC per container (its package, its records and
+    # the two Functions host containers, pre-created in storage.tf), not the whole account.
+    local.org_posture ? {
+      for c in concat(["deployments-qsmock", "quote-system-mock"], keys(local.functions_host_containers)) :
+      "Storage Blob Data Owner|${c}" => local.blob_container_ids[c]
+    } : { "Storage Blob Data Owner" = azurerm_storage_account.poc.id }
+  )
 
   scope                = each.value
-  role_definition_name = each.key
+  role_definition_name = split("|", each.key)[0]
   principal_id         = azurerm_function_app_flex_consumption.quote_mock.identity[0].principal_id
   principal_type       = "ServicePrincipal"
 }
@@ -211,16 +270,19 @@ resource "azurerm_key_vault_secret" "quote_mock_key" {
   value        = random_password.quote_mock_key.result
   key_vault_id = azurerm_key_vault.poc.id
   content_type = "function key of the mock quote system (brief 12b)"
+
+  # Brief 30 item 25: on a first apply the deploying identity must hold Secrets Officer before it can write.
+  depends_on = [azurerm_role_assignment.user_kv_secrets_officer]
 }
 
 # ------------------------------------------------------------------ the main app's access
 
 resource "azurerm_role_assignment" "func_integration" {
-  for_each = {
-    "Azure Service Bus Data Sender"   = azurerm_servicebus_namespace.poc.id
-    "Azure Service Bus Data Receiver" = azurerm_servicebus_namespace.poc.id
-    "EventGrid Data Sender"           = azurerm_eventgrid_topic.poc.id
-  }
+  for_each = local.integration_on ? {
+    "Azure Service Bus Data Sender"   = azurerm_servicebus_namespace.poc[0].id
+    "Azure Service Bus Data Receiver" = azurerm_servicebus_namespace.poc[0].id
+    "EventGrid Data Sender"           = azurerm_eventgrid_topic.poc[0].id
+  } : {}
 
   scope                = each.value
   role_definition_name = each.key
@@ -230,30 +292,38 @@ resource "azurerm_role_assignment" "func_integration" {
 
 # The operator peeks queues and the DLQ and publishes test events from the CLI.
 resource "azurerm_role_assignment" "user_integration" {
-  for_each = {
-    "Azure Service Bus Data Owner" = azurerm_servicebus_namespace.poc.id
-    "EventGrid Data Sender"        = azurerm_eventgrid_topic.poc.id
-  }
+  for_each = local.integration_on ? {
+    "Azure Service Bus Data Owner" = azurerm_servicebus_namespace.poc[0].id
+    "EventGrid Data Sender"        = azurerm_eventgrid_topic.poc[0].id
+  } : {}
 
   scope                = each.value
   role_definition_name = each.key
   principal_id         = data.azurerm_client_config.current.object_id
-  principal_type       = "User"
+  principal_type       = local.deployer_principal_type
 }
 
 locals {
-  integration_app_settings = {
-    "ServiceBus__fullyQualifiedNamespace" = "${azurerm_servicebus_namespace.poc.name}.servicebus.windows.net"
-    "Integration__CommandQueue"           = azurerm_servicebus_queue.quote_commands.name
-    "Integration__EventGridEndpoint"      = azurerm_eventgrid_topic.poc.endpoint
-    "QuoteSystem__BaseUrl"                = "https://${azurerm_function_app_flex_consumption.quote_mock.default_hostname}/api"
-    "QuoteSystem__Key"                    = "@Microsoft.KeyVault(SecretUri=${azurerm_key_vault_secret.quote_mock_key.versionless_id})"
-  }
+  # Brief 24: while hibernated the outbox keeps its rows (nothing relays them) and no event is published; the quote
+  # system settings stay (the mock app stays).
+  integration_app_settings = merge(
+    local.integration_on ? {
+      "ServiceBus__fullyQualifiedNamespace" = "${azurerm_servicebus_namespace.poc[0].name}.servicebus.windows.net"
+      "Integration__CommandQueue"           = azurerm_servicebus_queue.quote_commands[0].name
+      "Integration__EventGridEndpoint"      = azurerm_eventgrid_topic.poc[0].endpoint
+    } : {},
+    {
+      "QuoteSystem__BaseUrl" = "https://${azurerm_function_app_flex_consumption.quote_mock.default_hostname}/api"
+      "QuoteSystem__Key"     = "@Microsoft.KeyVault(SecretUri=${azurerm_key_vault_secret.quote_mock_key.versionless_id})"
+    }
+  )
 }
 
 # ------------------------------------------------------------------ Azure Load Testing
 
 resource "azurerm_load_test" "poc" {
+  count = local.integration_on ? 1 : 0 # brief 24: removed while hibernated
+
   name                = local.names.load_test
   resource_group_name = azurerm_resource_group.poc.name
   location            = azurerm_resource_group.poc.location
@@ -263,14 +333,15 @@ resource "azurerm_load_test" "poc" {
   identity {
     type = "SystemAssigned" # reads the demo credentials from Key Vault at run time
   }
-
-  depends_on = [azurerm_resource_provider_registration.load_testing]
 }
 
 resource "azurerm_role_assignment" "load_test_secrets" {
-  scope                = azurerm_key_vault.poc.id
+  count = local.integration_on ? 1 : 0
+
+  # Brief 30 item 50: outside the POC only the devauth-users secret the plan signs in with (infra/loadtest/config.yaml).
+  scope                = local.org_posture ? azurerm_key_vault_secret.dev_auth_users.resource_versionless_id : azurerm_key_vault.poc.id
   role_definition_name = "Key Vault Secrets User"
-  principal_id         = azurerm_load_test.poc.identity[0].principal_id
+  principal_id         = azurerm_load_test.poc[0].identity[0].principal_id
   principal_type       = "ServicePrincipal"
 }
 
@@ -279,7 +350,7 @@ resource "azurerm_role_assignment" "load_test_secrets" {
 # Subscription-level plan: threat protection (jailbreak / prompt-injection / data-leak alerts) on Azure AI services.
 # A platform cost line in the TCO sheet, not per document.
 resource "azurerm_security_center_subscription_pricing" "ai" {
-  count = var.defender_ai_enabled ? 1 : 0
+  count = local.defender_on ? 1 : 0 # brief 24: kept while hibernated (subscription-wide plan; owner's decision 2026-10-25)
 
   tier          = "Standard"
   resource_type = "AI"

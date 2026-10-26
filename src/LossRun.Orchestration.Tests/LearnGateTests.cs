@@ -87,4 +87,35 @@ public class LearnGateTests
         {
         }
     }
+
+    [Fact]
+    public void Item30_33_the_lease_outlasts_the_function_timeout_and_is_configuration()
+    {
+        var host = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(FindUp("src/LossRun.Functions/host.json"))))!;
+        var timeout = TimeSpan.Parse(host["functionTimeout"]!.GetValue<string>(), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.True(LearnGate.Lease > timeout, $"lease {LearnGate.Lease} must outlast functionTimeout {timeout}"); // before brief 30: 15 min < 30 min
+
+        Environment.SetEnvironmentVariable("Learn__LeaseMinutes", "50");
+        try
+        {
+            Assert.Equal(TimeSpan.FromMinutes(50), LearnGate.Lease);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("Learn__LeaseMinutes", null);
+        }
+    }
+
+    private static string FindUp(string relative)
+    {
+        for (var dir = AppContext.BaseDirectory; dir is not null; dir = Path.GetDirectoryName(dir))
+        {
+            if (File.Exists(Path.Combine(dir, relative)))
+            {
+                return Path.Combine(dir, relative);
+            }
+        }
+
+        throw new FileNotFoundException(relative);
+    }
 }

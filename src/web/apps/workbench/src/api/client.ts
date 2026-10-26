@@ -1,5 +1,5 @@
-import { API_BASE } from "../env.ts";
-import { authorizationHeader, useAuth } from "../auth/auth.ts";
+import { API_BASE, AUTH_MODE } from "../env.ts";
+import { authorizationHeader, signInAgain, useAuth } from "../auth/auth.ts";
 import type { ApiError } from "./types.ts";
 
 export class HttpError extends Error {
@@ -9,9 +9,14 @@ export class HttpError extends Error {
 }
 
 async function request(path: string, init: RequestInit = {}): Promise<Response> {
-  const headers = { ...(await authorizationHeader()), ...(init.headers as Record<string, string> | undefined) };
-  const res = await fetch(`${API_BASE}${path}`, { ...init, headers });
-  if (res.status === 401) useAuth.getState().signOut();
+  const send = async (forceRefresh: boolean) =>
+    fetch(`${API_BASE}${path}`, { ...init, headers: { ...(await authorizationHeader(forceRefresh)), ...(init.headers as Record<string, string> | undefined) } });
+  let res = await send(false);
+  if (res.status === 401 && AUTH_MODE === "entra") {
+    // Brief 24 step 1: one retry with a token refreshed past the cache, then sign in again (the 401 was a thrown error before).
+    res = await send(true);
+    if (res.status === 401) await signInAgain();
+  } else if (res.status === 401) useAuth.getState().signOut();
   if (!res.ok) {
     let body: ApiError | null = null;
     try {
@@ -37,7 +42,7 @@ export async function getBlob(path: string, signal?: AbortSignal): Promise<Blob>
   return (await request(path, { signal })).blob();
 }
 
-export async function sendJson<T>(method: "POST" | "PUT", path: string, body: unknown): Promise<T> {
+export async function sendJson<T>(method: "POST" | "PUT" | "PATCH", path: string, body: unknown): Promise<T> {
   const res = await request(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const text = await res.text();
   return (text ? JSON.parse(text) : null) as T;

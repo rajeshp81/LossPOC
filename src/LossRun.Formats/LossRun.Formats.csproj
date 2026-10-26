@@ -11,6 +11,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Brief 29: alias activation thresholds are configuration (config/alias-policy.json). -->
+    <EmbeddedResource Include="..\..\config\alias-policy.json" LogicalName="LossRun.Config.alias-policy.json" Link="Config\alias-policy.json" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="LossRun.Formats.Tests" />
   </ItemGroup>
 

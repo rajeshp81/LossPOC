@@ -21,7 +21,9 @@ public sealed record ProofReport(IReadOnlyList<ProofCheck> Checks, int Claims, i
 /// </summary>
 public static class AuditProof
 {
-    private static readonly string[] LedgerTables = ["AuditEvent", "Override", "ExtractedValue", "UsageEvent"];
+    /// <summary>Brief 30 item 35: the append-only ledger tables are read from the deployed database (sys.tables), never a hard-coded list.</summary>
+    private const string LedgerTablesQuery =
+        "SELECT name FROM sys.tables WHERE ledger_type_desc = N'APPEND_ONLY_LEDGER_TABLE' AND SCHEMA_NAME(schema_id) = N'dbo' ORDER BY name";
 
     private static readonly string[] Bookkeeping = [nameof(ClaimRow.LastOverrideId), nameof(ClaimRow.ChangedBy)];
 
@@ -99,9 +101,33 @@ public static class AuditProof
     {
         var checks = new List<ProofCheck>();
         await using var connection = await LossRun.Data.SqlConnections.OpenAsync(connectionString, cancellationToken).ConfigureAwait(false);
-        foreach (var table in LedgerTables)
+        var tables = new List<(string Table, string Column)>();
+        await using (var list = new SqlCommand(LedgerTablesQuery, connection))
+        await using (var reader = await list.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
-            foreach (var statement in new[] { $"UPDATE dbo.{table} SET Id = Id WHERE Id = (SELECT MIN(Id) FROM dbo.{table})", $"DELETE FROM dbo.{table} WHERE Id = (SELECT MIN(Id) FROM dbo.{table})" })
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                tables.Add((reader.GetString(0), ""));
+            }
+        }
+
+        for (var i = 0; i < tables.Count; i++)
+        {
+            // Any user column will do: the engine refuses the statement on an append-only table whatever it touches.
+            await using var column = new SqlCommand("SELECT TOP (1) name FROM sys.columns WHERE object_id = OBJECT_ID(@t) AND is_hidden = 0 AND generated_always_type = 0 ORDER BY column_id",
+                connection);
+            column.Parameters.AddWithValue("@t", $"dbo.{tables[i].Table}");
+            tables[i] = (tables[i].Table, (string)(await column.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!);
+        }
+
+        if (tables.Count == 0)
+        {
+            checks.Add(new ProofCheck("b. append-only ledger tables", false, "none found in dbo"));
+        }
+
+        foreach (var (table, col) in tables)
+        {
+            foreach (var statement in new[] { $"UPDATE TOP (1) dbo.[{table}] SET [{col}] = [{col}]", $"DELETE TOP (1) FROM dbo.[{table}]" })
             {
                 await using var tx = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
                 string outcome;

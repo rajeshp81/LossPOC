@@ -25,6 +25,7 @@
     },
     { "name": "valuationDate", "type": "Edm.DateTimeOffset", "filterable": true, "retrievable": true, "sortable": true },
     { "name": "formatRef", "type": "Edm.String", "filterable": true, "retrievable": true },
+    { "name": "reviewStatus", "type": "Edm.String", "filterable": true, "retrievable": true },
     { "name": "policyNumbers", "type": "Collection(Edm.String)", "searchable": true, "filterable": true, "retrievable": true },
     { "name": "expiresAt", "type": "Edm.DateTimeOffset", "filterable": true, "retrievable": true }
   ],

@@ -36,6 +36,7 @@ public sealed record RoutingPolicy
 }
 
 /// <summary>Structured, UI-ready routing outcome ("format memory hit: … · 0 LLM calls").</summary>
+/// <param name="FingerprintKey">Brief 26: the document's structural fingerprint (<see cref="GraphFingerprint.ShortKey"/>), the escalation dedupe key when no format matched.</param>
 public sealed record RoutingDecision(
     RoutingTier Tier,
     IReadOnlyList<string> Reasons,
@@ -56,7 +57,24 @@ public sealed record RoutingDecision(
     int? ShadowReplay = null,
     bool ConfirmNewFormat = false,
     string? RecoveredFrom = null,
-    string? HardFailureKind = null);
+    string? HardFailureKind = null,
+    string? FingerprintKey = null,
+    int UnnormalizedValues = 0);
+
+/// <summary>Review reasons for printed values replay could not normalize (brief 30 item 4).</summary>
+public static class UnnormalizedReasonText
+{
+    public const string FillDown = "period-fill-down";
+
+    /// <summary>Brief 34 A3: how the fill-down review reason starts; the review screen offers the fill-down toggle when a reason does.</summary>
+    public const string FillDownReasonPrefix = "policy cell blank on ";
+}
+
+/// <summary>Brief 30 item 4: a printed value replay could not normalize, and where it was printed.</summary>
+public sealed record NormalizationIssue(string FieldPath, string Raw, string Normalizer, int? Page, IReadOnlyList<double>? Polygon, string? Sheet, string? Cell)
+{
+    public string Where => Sheet is not null ? $"sheet {Sheet} cell {Cell}" : Page is { } p ? $"page {p}" : "location unknown";
+}
 
 public sealed class FormatRouter(RoutingPolicy? policy = null)
 {
@@ -66,12 +84,38 @@ public sealed class FormatRouter(RoutingPolicy? policy = null)
     /// <param name="narrative">A PDF with no table at all (a narrative statement): with no format it goes to Review, not to learn (08 Answers 3).</param>
     /// <param name="scanDpi">Resolution of a scanned PDF (null for born-digital files or when unknown): below
     /// <see cref="RoutingPolicy.MinScanDpiToLearn"/> a Learn decision becomes Review.</param>
+    /// <summary>
+    /// The review reasons for values that did not normalize. Brief 31 Answers 5: blank policy cells under a format without <c>fillDown</c> get their own
+    /// reason in words, because the remedy is the format, not the cell: the confirm-format review is where fill-down is turned on.
+    /// </summary>
+    public static IReadOnlyList<string> UnnormalizedReasons(IReadOnlyList<NormalizationIssue> unnormalized)
+    {
+        var reasons = new List<string>();
+        var fillDown = unnormalized.Where(u => u.Normalizer == UnnormalizedReasonText.FillDown).ToList();
+        if (fillDown.Count > 0)
+        {
+            reasons.Add($"{UnnormalizedReasonText.FillDownReasonPrefix}{fillDown.Count} row(s), each attached to the period above: a fill-down export, or a dropped cell? "
+                + "Confirm the format (the confirm-format review turns fill-down on) → review with pre-fill");
+        }
+
+        var other = unnormalized.Where(u => u.Normalizer != UnnormalizedReasonText.FillDown).ToList();
+        if (other.Count > 0)
+        {
+            reasons.Add($"{other.Count} printed value(s) could not be normalized: "
+                + string.Join("; ", other.Take(3).Select(u => $"{u.FieldPath} '{u.Raw}' ({u.Normalizer}, {u.Where})"))
+                + (other.Count > 3 ? $"; +{other.Count - 3} more" : "") + " → review with pre-fill");
+        }
+
+        return reasons;
+    }
+
     public RoutingDecision Decide(FingerprintMatch match, ReplayResult? replay, double? meanOcrConfidence, bool handwriting = false,
         OcrFailures.Classification? failures = null, bool narrative = false, int? scanDpi = null)
     {
         var reasons = new List<string>();
         var hard = replay?.RuleOutcomes.Count(o => o.Status == RuleStatus.Fail && o.Severity == RuleSeverity.Hard) ?? 0;
-        var soft = replay?.RuleOutcomes.Count(o => o.Status == RuleStatus.Fail && o.Severity == RuleSeverity.Soft) ?? 0;
+        // Brief 29 §3: context rules (R-15 stale valuation, R-25 missing year) judge the submission; no repair fixes them.
+        var soft = replay?.RuleOutcomes.Count(o => o.Status == RuleStatus.Fail && o.Severity == RuleSeverity.Soft && !RuleCatalog.Embedded.ContextRules.Contains(o.RuleId)) ?? 0;
         var flags = replay?.RuleOutcomes.Count(o => o.Status == RuleStatus.Fail && o.Severity == RuleSeverity.Flag) ?? 0;
         var unmapped = replay?.UnmappedHeaders.Count ?? 0;
         var formatLabel = match.Format is { } f ? $"{f.CarrierName} {f.FormatId} v{f.Version}" : null;
@@ -94,6 +138,19 @@ public sealed class FormatRouter(RoutingPolicy? policy = null)
         {
             tier = RoutingTier.Review;
             reasons.Add($"carrier-mismatch: the submission names a different carrier than {match.Format?.CarrierName} ({match.Format?.Ref})");
+        }
+        else if (CarrierOnPageDiffers(match.Format, replay) is { } printed)
+        {
+            // Brief 35 §3: the same signal without a hint. A spec that reads another party's name as the carrier (brief 34 wake, c8: the
+            // insured) would deliver it on every replay; the format knows its own carrier.
+            tier = RoutingTier.Review;
+            reasons.Add($"{CarrierOnPageReasonPrefix}\"{printed}\" differs from the format's \"{match.Format!.CarrierName}\" ({match.Format.Ref})");
+        }
+        else if (match.Format is null && match.Ambiguous is { Count: > 1 } ambiguous)
+        {
+            // Brief 30 item 11: two formats print exactly these keys and nothing (no carrier hint, no embedding) separates them.
+            tier = RoutingTier.Review;
+            reasons.Add($"ambiguous format: {string.Join(", ", ambiguous)} share this layout's keys and the submission names no carrier → review; not learned");
         }
         else if (match.Format is null && narrative)
         {
@@ -128,7 +185,7 @@ public sealed class FormatRouter(RoutingPolicy? policy = null)
             tier = RoutingTier.Review;
             reasons.Add("replay did not run");
         }
-        else if (replay.Stats.ClaimRows == 0 && replay.Document.NoLossesStatement != true && replay.Document.PolicyPeriods.All(p => p.DetailLevel != DetailLevel.SummaryOnly))
+        else if (replay.Stats.ClaimRows == 0 && replay.Document.NoLossesStatement != true && replay.Document.PolicyPeriods.All(p => p.DetailLevel != DetailLevel.SummaryOnly || p.Subtotals is null))
         {
             // An empty extraction passes every claim-level rule vacuously; without a printed "no losses" statement it is
             // a replay that found nothing, not a clean loss run (brief 08 eval run: 38 CSVs accepted with 0 claims).
@@ -179,6 +236,26 @@ public sealed class FormatRouter(RoutingPolicy? policy = null)
             reasons.Add($"{match.Format!.Ref} prints totals but none were read: the claims cannot be reconciled → review with pre-fill");
         }
 
+        // Brief 17 Answers 2: "Loss Paid" read as indemnity without a separate medical column is accepted only when a printed
+        // total reconciles to it (the tie-breaker); otherwise the reviewer decides the reading.
+        if (tier == RoutingTier.ReplayAccepted && replay is { AmbiguousComposites.Count: > 0 }
+            && !(replay.RuleOutcomes.Any(o => o.RuleId is "R-10" or "R-12" && o.Status == RuleStatus.Pass)
+                 && !replay.RuleOutcomes.Any(o => o.RuleId is "R-10" or "R-12" && o.Status == RuleStatus.Fail)))
+        {
+            tier = RoutingTier.Review;
+            reasons.Add($"{string.Join("; ", replay.AmbiguousComposites)}; no printed total confirms the reading → review");
+        }
+
+        // Brief 30 item 4: a printed value that did not normalize was dropped, and with R-02/R-20 not applicable on null and sums
+        // skipping nulls every rule can still pass. Accepting would deliver a claim with a gap; the reviewer gets the cell instead.
+        // (Kept rows of another line of business never report their claim type or line: ReplayEngine leaves those out.)
+        var unnormalized = replay?.Unnormalized ?? [];
+        if (tier is RoutingTier.ReplayAccepted or RoutingTier.Review && unnormalized.Count > 0)
+        {
+            tier = RoutingTier.Review;
+            reasons.AddRange(UnnormalizedReasons(unnormalized));
+        }
+
         if (tier == RoutingTier.Learn && scanDpi is { } dpi && dpi < _policy.MinScanDpiToLearn)
         {
             tier = RoutingTier.Review;
@@ -216,7 +293,7 @@ public sealed class FormatRouter(RoutingPolicy? policy = null)
 
         return new RoutingDecision(tier, reasons, match.Format?.Ref, match.Format?.CarrierName, match.Tier, match.Score, match.Drift, unmapped, hard, soft, flags,
             meanOcrConfidence, replay?.ModelCalls ?? 0, match.EmbeddingCalls, badge, RecoveredFrom: match.RecoveredFrom,
-            HardFailureKind: hard == 0 ? null : failures is { AllOcr: true } ? "ocr" : "structural");
+            HardFailureKind: hard == 0 ? null : failures is { AllOcr: true } ? "ocr" : "structural", UnnormalizedValues: unnormalized.Count);
     }
 
     /// <summary>
@@ -232,25 +309,41 @@ public sealed class FormatRouter(RoutingPolicy? policy = null)
         OcrHeaders.IsScanned(graph) && graph.SourceFile.ScanDpi is { } dpi && dpi < (policy ?? new RoutingPolicy()).MinScanDpiToLearn;
 
     /// <summary>Mean OCR word confidence of a graph (null for spreadsheets, which have no OCR).</summary>
+    /// <summary>Brief 35 §3: how the review reason starts when the carrier name on the page is not the format's carrier.</summary>
+    public const string CarrierOnPageReasonPrefix = "carrier name on the page differs from the format's: ";
+
+    /// <summary>
+    /// Brief 35 §3: the carrier name the replay read, when it is not the format's own carrier (<see cref="FormatFingerprinter.SameCarrier"/>:
+    /// normalized text, punctuation and spacing ignored). Null when either is absent: a hand spec without a carrier name is exempt.
+    /// </summary>
+    public static string? CarrierOnPageDiffers(CarrierFormat? spec, ReplayResult? replay) =>
+        spec is not null && spec.KnownCarrierNames.Any() && replay?.Document.CarrierName is { Length: > 0 } printed && !FormatFingerprinter.KnowsCarrier(spec, printed)
+            ? printed : null;
+
     public static double? MeanOcrConfidence(DocumentGraph graph) =>
-        graph.Words.Count == 0 ? null : Math.Round(graph.Words.Average(w => w.Confidence), 4);
+        WordConfidence.Mean(graph.Words) is { } mean ? Math.Round(mean, 4) : null; // brief 31: words without a confidence are unknown, not 0
 }
 
 /// <summary>Fingerprint → replay → route for one loss-run graph; updates per-field success counters on accepted replays.</summary>
-public sealed class FormatMemory(IFormatRegistry registry, IEmbeddingService? embeddings, FormatRouter? router = null)
+public sealed class FormatMemory(IFormatRegistry registry, IEmbeddingService? embeddings, FormatRouter? router = null, AliasPolicy? aliasPolicy = null)
 {
+    /// <summary>Learned-alias changes of the last <see cref="ProcessAsync"/> (ADR 0019: evidence and promotions from an accepted replay).</summary>
+    public IReadOnlyList<AliasChange> AliasChanges { get; private set; } = [];
+
     private readonly FormatFingerprinter _fingerprinter = new(registry, embeddings);
     private readonly FormatRouter _router = router ?? new FormatRouter();
 
     public async Task<(FingerprintMatch Match, ReplayResult? Replay, RoutingDecision Decision)> ProcessAsync(DocumentGraph graph, string runId,
         DateTimeOffset processedAt, RuleContext? context = null, SubmissionContext? submission = null, CancellationToken cancellationToken = default)
     {
+        AliasChanges = [];
         var match = await _fingerprinter.MatchAsync(graph, runId, submission, cancellationToken).ConfigureAwait(false);
         var scanned = OcrHeaders.IsScanned(graph);
+        var glossary = await registry.GlossaryAsync(cancellationToken: cancellationToken).ConfigureAwait(false); // ADR 0019: with the active learned aliases
 
         // On drift the prior version is replayed too: its unmapped headers decide delta (header-level) vs learn.
-        var replay = match.Format is not null && !match.CarrierMismatch ? ReplayEngine.Execute(graph, match.Format, context, submission: submission) : null;
-        if (match.Format is null && !match.CarrierMismatch && await RecoverAsync(graph, match, context, submission, scanned, cancellationToken).ConfigureAwait(false) is { } recovered)
+        var replay = match.Format is not null && !match.CarrierMismatch ? ReplayEngine.Execute(graph, match.Format, context, glossary, submission: submission) : null;
+        if (match.Format is null && !match.CarrierMismatch && match.Ambiguous is not { Count: > 1 } && await RecoverAsync(graph, match, context, submission, scanned, glossary, cancellationToken).ConfigureAwait(false) is { } recovered)
         {
             (match, replay) = (match with { Format = recovered.Spec, Tier = "recovered", RecoveredFrom = recovered.From }, recovered.Replay);
         }
@@ -294,6 +387,12 @@ public sealed class FormatMemory(IFormatRegistry registry, IEmbeddingService? em
                 }
             }, cancellationToken).ConfigureAwait(false);
 
+            // ADR 0019: the accepted replay verifies the learned aliases its spec maps (evidence; 3 documents across 2 formats activate).
+            var tie = replay.RuleOutcomes.Where(o => o.RuleId is "R-10" or "R-12").ToList() is { Count: > 0 } totals ? totals.All(o => o.Status != RuleStatus.Fail) : (bool?)null;
+            var policy = await (aliasPolicy ?? AliasPolicy.Default).WithRegistryAsync(registry, cancellationToken).ConfigureAwait(false); // brief 29 Answers 4
+            AliasChanges = await registry.UpdateLearnedGlossaryAsync(g => AliasLifecycle.RecordVerified(g, spec, graph.DocumentId, "replay", tie, processedAt,
+                policy), cancellationToken).ConfigureAwait(false);
+
             if (shadowReplay is { } n)
             {
                 decision = decision with
@@ -330,8 +429,9 @@ public sealed class FormatMemory(IFormatRegistry registry, IEmbeddingService? em
     /// only a delta for unmapped headers, or fails only on OCR-level values (→ Review with pre-fill). Structural failures
     /// or no rows reject it. Learning happens only when no candidate is usable.
     /// </summary>
+    /// <param name="glossary">Brief 30 item 18: the registry's glossary (seed + active learned aliases), the one a fingerprint hit replays with.</param>
     private async Task<Recovered?> RecoverAsync(DocumentGraph graph, FingerprintMatch match, RuleContext? context, SubmissionContext? submission, bool scanned,
-        CancellationToken cancellationToken)
+        Glossary glossary, CancellationToken cancellationToken)
     {
         var hint = submission?.CarrierHint;
         var tokens = FingerprintText.PageTokens(graph);
@@ -357,11 +457,11 @@ public sealed class FormatMemory(IFormatRegistry registry, IEmbeddingService? em
             ReplayResult replay;
             try
             {
-                replay = ReplayEngine.Execute(graph, spec, context, submission: submission);
+                replay = ReplayEngine.Execute(graph, spec, context, glossary, submission: submission);
             }
-            catch (Exception e) when (e is InvalidOperationException or FormatException or ArgumentException or System.Text.RegularExpressions.RegexMatchTimeoutException)
+            catch (Exception e) when (e is not OperationCanceledException)
             {
-                continue;
+                continue; // brief 30 item 38: a candidate that cannot replay is unusable; it never fails the document's routing
             }
 
             var hard = replay.RuleOutcomes.Count(o => o.Status == RuleStatus.Fail && o.Severity == RuleSeverity.Hard);

@@ -129,7 +129,8 @@ public class ImportTests
         File.WriteAllLines(aligned, File.ReadAllLines(aligned).Select(l => l.StartsWith("archive-only,", StringComparison.Ordinal) && l.Contains("|2024-04-01", StringComparison.Ordinal)
             ? l.Replace(",,False,", $",{entry.Id},True,", StringComparison.Ordinal) : l));
 
-        Assert.Equal(0, TruthBuilder.Run(archive, aligned, corpus));
+        Assert.Equal(3, TruthBuilder.Run(archive, aligned, corpus)); // WC-19-0009 is left unattributed: refused without --accept-defaults (brief 30 item 21)
+        Assert.Equal(0, TruthBuilder.Run(archive, aligned, corpus, acceptDefaults: true));
         var truth = CorpusManifest.Truth(corpus, entry.Id);
         Assert.Equal(3, truth.Document.PolicyPeriods.Single().Claims.Count);
         Assert.Contains("medical.reserve", truth.Printed.ClaimFields);
@@ -190,7 +191,7 @@ public class ImportTests
             wb.Save();                                     // WC-19-0009 and WC-24-0004 left blank → exclude
         }
 
-        Assert.Equal(0, TruthBuilder.Run(archive, Path.Combine(align, "aligned.csv"), corpus, workbook));
+        Assert.Equal(0, TruthBuilder.Run(archive, Path.Combine(align, "aligned.csv"), corpus, workbook, acceptDefaults: true));
         var truth = CorpusManifest.Truth(corpus, entry.Id).Document.PolicyPeriods.Single().Claims;
         Assert.Equal(["WC 24 0001", "WC-24-0002", "WC-24-0003"], truth.Select(c => c.ClaimNumber).Order(StringComparer.Ordinal));
         Assert.Equal(90m, truth.Single(c => c.ClaimNumber == "WC-24-0002").Medical!.Paid); // extracted-correct: what the document prints
@@ -206,7 +207,7 @@ public class ImportTests
             wb.Save();
         }
 
-        var error = Assert.Throws<FormatException>(() => TruthBuilder.Run(archive, Path.Combine(align, "aligned.csv"), corpus, workbook));
+        var error = Assert.Throws<FormatException>(() => TruthBuilder.Run(archive, Path.Combine(align, "aligned.csv"), corpus, workbook, acceptDefaults: true));
         Assert.Contains("the archive has no such claim", error.Message, StringComparison.Ordinal);
     }
 

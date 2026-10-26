@@ -29,4 +29,8 @@
     <InternalsVisibleTo Include="LossRun.Orchestration.Tests" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Brief 33 (ADR 0028): which activity failures the Durable layer retries is data, not code. -->
+    <EmbeddedResource Include="..\..\config\retry-policy.json" LogicalName="LossRun.Config.retry-policy.json" Link="Config\retry-policy.json" />
+  </ItemGroup>
 </Project>

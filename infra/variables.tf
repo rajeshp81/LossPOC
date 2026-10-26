@@ -140,7 +140,7 @@ variable "sql_max_size_gb" {
 }
 
 variable "sql_admin_login" {
-  description = "Display login of the Entra SQL admin (the deploying user; object id comes from the signed-in identity)."
+  description = "Display login of the Entra SQL admin: the deploying user, or a group with sql_admin_object_id set (null object id = the signed-in identity)."
   type        = string
 }
 
@@ -175,7 +175,7 @@ variable "function_max_instances" {
 # ---- Search ---------------------------------------------------------------
 
 variable "search_enabled" {
-  description = "Create the AI Search service. A subscription may hold only one free-tier service and lossrun-demo-rg already has one."
+  description = "Create the AI Search service. A subscription may hold only one free-tier service; use basic where it is taken."
   type        = bool
   default     = false
 }
@@ -204,6 +204,18 @@ variable "chat_workspace_ttl_hours" {
 }
 
 # ---- Monitoring / cost ----------------------------------------------------
+
+variable "hibernate" {
+  description = "Brief 24: stop standing cost between work sessions. When true, AI Search, Service Bus, Event Grid and Azure Load Testing are not created, demo_mode is forced off (no always-ready instances) and the Log Analytics daily cap drops to the minimum. SQL (serverless, auto-pause), Blob, Key Vault, the Function Apps, the model deployments and both Static Web Apps stay. Wake: runbook section Hibernate."
+  type        = bool
+  default     = false
+}
+
+variable "budget_monthly_usd" {
+  description = "Brief 24: Cost Management budget on the resource group, with an alert to the subscription owners at 100 % of actual spend and 80 % forecast."
+  type        = number
+  default     = 10
+}
 
 variable "log_analytics_daily_quota_gb" {
   description = "Daily ingestion cap to keep standing cost down."
@@ -256,6 +268,12 @@ variable "cu_inline_max_pages" {
   default     = 0
 }
 
+variable "applicant_may_create_quotes" {
+  description = "Brief 32 Answers 4 (app setting Quotes__ApplicantMayCreate): may an Applicant's upload create a quote nothing names yet? Null: true in the poc environment (a demo convenience), false elsewhere (the quote is the quote system's key and exists before any upload)."
+  type        = bool
+  default     = null
+}
+
 variable "review_timeout_days" {
   description = "Durable timer raced with the review decision."
   type        = number
@@ -263,20 +281,44 @@ variable "review_timeout_days" {
 }
 
 variable "api_auth_mode" {
-  description = "entra (Entra ID bearer, needs Auth__TenantId/Auth__Audience from an app registration) or basic (demo host, users in Key Vault)."
+  description = "entra (Entra ID bearer, needs Auth__TenantId/Auth__Audience from an app registration) or basic (the POC demo host only, users in Key Vault). Null = basic in the poc environment, entra everywhere else."
   type        = string
-  default     = "basic"
+  default     = null
 
   validation {
-    condition     = contains(["entra", "basic"], var.api_auth_mode)
+    condition     = var.api_auth_mode == null || contains(["entra", "basic"], coalesce(var.api_auth_mode, "entra"))
     error_message = "api_auth_mode must be entra or basic."
+  }
+
+  # Brief 30 item 10: HTTP Basic demo users on a public endpoint are a POC demo-host convenience, never an organisation
+  # environment's sign-in (ADR 0027).
+  validation {
+    condition     = var.api_auth_mode != "basic" || var.environment == "poc"
+    error_message = "api_auth_mode = \"basic\" is allowed only in the poc environment; set api_auth_mode = \"entra\" with create_entra_app = true or auth_audience (ADR 0027)."
+  }
+}
+
+variable "auth_tenant_id" {
+  description = "Entra tenant of the API app registration when the identity team creates it (create_entra_app = false). Null = the deploying identity's tenant."
+  type        = string
+  default     = null
+}
+
+variable "auth_audience" {
+  description = "Application ID URI or client id of the API app registration the identity team created (Auth__Audience), when create_entra_app = false. Required for api_auth_mode = entra without create_entra_app."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.auth_audience != null || var.create_entra_app || coalesce(var.api_auth_mode, var.environment == "poc" ? "basic" : "entra") != "entra"
+    error_message = "Entra auth needs an audience: set create_entra_app = true, or auth_audience (and auth_tenant_id) from the identity team's app registration."
   }
 }
 
 variable "dev_auth_users" {
   description = "Roles that get one basic-auth demo user each (user name = lower-case role)."
   type        = list(string)
-  default     = ["Applicant", "Underwriter", "UWManager", "Admin"]
+  default     = ["Applicant", "Underwriter", "UWManager", "Admin", "Engineer"]
 }
 
 # ---------------------------------------------------------------- 07 Answers 2-3
@@ -352,9 +394,9 @@ variable "web_preview_origins" {
 }
 
 variable "web_extra_origins" {
-  description = "Extra browser origins allowed to call the API (the local Vite dev server for live-mode development)."
+  description = "Extra browser origins allowed to call the API. Null = the local Vite dev server (http://localhost:5173) in the poc environment, none elsewhere (brief 30 item 50)."
   type        = list(string)
-  default     = ["http://localhost:5173"]
+  default     = null
 }
 
 # ------------------------------------------------------------------ brief 12b
@@ -378,7 +420,30 @@ variable "quote_mock_max_instances" {
 }
 
 variable "defender_ai_enabled" {
-  description = "Defender for Cloud AI threat protection plan on the subscription (12 Answers)."
+  description = "Defender for Cloud AI threat protection plan on the subscription (12 Answers). Opt-in (brief 30 item 25, ADR 0027): the plan is a subscription-wide setting the subscription owner decides, and destroying this stack would switch it off for every AI resource in the subscription. The POC sets it in poc.tfvars."
   type        = bool
-  default     = true
+  default     = false
+}
+
+variable "diagnostics_enabled" {
+  description = "Diagnostic settings (logs and metrics to the Log Analytics workspace) on Key Vault, Storage, SQL (with server auditing), Search, Service Bus, the Foundry resource and both Function Apps (brief 30 item 25). Null = on outside the poc environment, off in poc."
+  type        = bool
+  default     = null
+}
+
+variable "deployer_principal_type" {
+  description = "Principal type of the identity running Terraform, for its role assignments. Null = derived: User when signed in through the Azure CLI or Azure PowerShell, ServicePrincipal otherwise (a pipeline)."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.deployer_principal_type == null || contains(["User", "ServicePrincipal", "Group"], coalesce(var.deployer_principal_type, "User"))
+    error_message = "deployer_principal_type must be User, ServicePrincipal or Group."
+  }
+}
+
+variable "sql_admin_object_id" {
+  description = "Object id of the Entra SQL admin (a group, so the admin outlives one person). Null = the identity running Terraform. sql_admin_login is its display name."
+  type        = string
+  default     = null
 }

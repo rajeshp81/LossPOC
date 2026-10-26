@@ -6,15 +6,15 @@
 
 | Item | Where it lives now | Form |
 |---|---|---|
-| Source code: .NET 10 backend, React workbench, CLI | This repository | Git history, all branches |
+| Source code: .NET 10 backend, React workbench, CLI | This repository | An organisation-ready export: one squashed commit, no history, no personal or POC names |
 | Infrastructure | `infra/` (Terraform, `azurerm` + `azapi`) | Code. A new state backend is created in the client's tenant; no state file transfers |
 | Database schema | `db/master.xml`, `db/changelog/` (rerunnable, Liquibase style), `db/deploy.sql` | Scripts. Applied fresh in the client's database |
-| Data contracts and catalogs | `docs/evaluation/` (canonical schema, glossary, code sets, rule catalog R-01…R-26), `docs/analytics/catalog.yaml` (41 metrics) | Files |
+| Data contracts and catalogs | `docs/evaluation/` (canonical schema, glossary, code sets, rule catalog R-01…R-33), `docs/analytics/catalog.yaml` (41 metrics) | Files |
 | Format registry seeds | `src/TestShared/formats/` (hand specs). **No learned formats transfer**: they were learned from synthetic carriers | Files |
 | Evaluation harness and protocol | `src/LossRun.Evaluation`, `docs/evaluation/scoring-protocol.md`, `sealed-set-protocol.md` | Code and documents |
 | Runbooks | `docs/operations/runbook.md`, `closeout/07-runbooks.md` | Documents |
 | Governance pack | `docs/poc-plan/closeout/` (9 artefacts, acceptance table) | Documents, for client sign-off |
-| Decisions | `docs/decisions/` (ADRs 0001–0015) | Documents |
+| Decisions | `docs/decisions/` (ADRs 0001–0027) | Documents |
 
 ## What stays with the build developer until green light
 
@@ -23,6 +23,10 @@
 - The synthetic corpus, the eval runs and the recorded demo data. They can be regenerated from the seed (`lossrun eval generate --seed 8`).
 - Repository access. The client gets a copy or a transfer at green light, not before.
 
+## The quote system's one rule (ADR 0024)
+
+The real quote system replaces the mock behind the same `PUT /quotes/{id}`, `POST /quotes/{id}/{collection}` contract. Beyond the `Idempotency-Key` it already has to honour (a repeated key returns the first answer and changes nothing), it must implement exactly one more rule. Each `quote.payload` body (and Service Bus property) carries `quoteRevision`, which increases with every change to the quote's data: upload completed, review decided, reopened decision, override. The receiver keeps the highest revision it has applied and answers **409 with error code `stale-revision`** to a lower one, changing nothing. The dispatcher records that as `superseded` and neither retries nor dead-letters it, because a newer command already reached the quote. A receiver that fetches the full payload uses the pinned `quotePayloadUrl` (`?revision=<n>`): 409 `revision-superseded` there means a newer revision exists. `ETag: "q-<n>"` and `If-None-Match` let it poll cheaply.
+
 ## Order of steps in the client tenant
 
 1. **Subscription and quota.** Create the subscription and resource group. Request these and wait for them (they gated this POC: ADRs 0001, 0003, 0004):
@@ -30,8 +34,8 @@
    - Content Understanding;
    - Azure SQL in the chosen region;
    - AI Search.
-2. **Terraform apply.** Run it with a client `environments/<env>.tfvars`. Set `create_entra_app = true` if the identity team allows it; otherwise they create the app registration.
-3. **Entra app roles.** Map Applicant, Underwriter, UWManager and Admin to client groups, with PIM for Admin. Turn off HTTP Basic (artefact 6).
+2. **Terraform apply.** Run it with a client `environments/<env>.tfvars` (start from `sandbox.tfvars.example`; ADR 0027). Set `create_entra_app = true` if the identity team allows it; otherwise they create the app registration and hand over `auth_tenant_id` / `auth_audience`.
+3. **Entra app roles.** Map the six app roles (Applicant, Underwriter, UWManager, Admin, Engineer, QuoteSystem) to client groups or service identities, with PIM for Admin. HTTP Basic is refused outside the POC environment (artefact 6, ADR 0027).
 4. **Schema deploy.** `lossrun-db deploy --param appPrincipalName=<function app>`, then `lossrun-db audit-proof`.
 5. **Blind set from the keyed archive.** The actuarial and UW team seal 300–500 documents (`sealed-set-protocol.md`) and release the ~100-document tuning set. Run the blind set once and score it.
 6. **Shadow period, 30 days.** Run alongside the manual process. Compare re-keying minutes, quote cycle time and accuracy on real submissions before cut-over.

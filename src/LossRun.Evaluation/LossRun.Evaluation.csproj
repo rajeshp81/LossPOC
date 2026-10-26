@@ -22,6 +22,7 @@
     <ProjectReference Include="..\LossRun.Analytics\LossRun.Analytics.csproj" />
     <ProjectReference Include="..\LossRun.Api.Contracts\LossRun.Api.Contracts.csproj" />
     <ProjectReference Include="..\LossRun.Chat\LossRun.Chat.csproj" />
+    <ProjectReference Include="..\LossRun.Data\LossRun.Data.csproj" />
   </ItemGroup>
 
   <ItemGroup>

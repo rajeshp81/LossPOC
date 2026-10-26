@@ -18,6 +18,16 @@
 5. **Reconcile to the real bill.** Every resource is tagged `project=lossrun-poc`; Cost Management export (daily, to the `evals` container) is compared with the metered total per day. Report the ratio (metered ÷ billed) and explain gaps (price staleness, untracked meters, minimum charges). Target: metered within ±10% of billed for AI services; standing costs (SQL, Search, storage) reported separately as "platform" not "per document".
 6. **Audit tie-in.** `UsageEvent` rows are append-only (ledger table) so the cost record cannot be edited after the fact.
 
+## Brief 30: pricing by model name, and no silent $0
+
+- **Price lookup.** A usage event is priced as its model: `UsageEvent.ModelName`, else the deployment's model from the `Models__DeploymentModels` map (Terraform writes `deployment=model;…` from `model_deployments`), else the deployment name.
+  - Before, a deployment named apart from its model (`chat-gpt-5.4-mini`) found no price and cost $0.
+- **No silent $0.** A line with no price in `config/azure-prices.json` is kept with source `missing price`.
+  - `DocumentCost.UnpricedLines` and `Unpriced` name it, `CostUsd` covers the priced lines only, and the summary reads "unpriced (…)".
+  - The escalation `missing-price` (ADR 0025) is raised, keyed by the meter.
+- **The price file.** The Functions host reads `config/azure-prices.json` from its own config path when it is deployed there (`Prices:Path`, default `<app>/config/azure-prices.json`); the embedded copy is only the fallback.
+- **Brief 31:** `lossrun eval reconcile` builds its model lines from `config/models.json` (learn, delta and embedding deployments). Each model price entry in `config/azure-prices.json` carries `billMeterPrefixes` (the Cost Management meter names, e.g. `5.4 mini cd Inp`) and `billUnit`. A model with no price or no bill meters is a configuration error. The gpt-5.2 prefixes follow the gpt-5.4-mini pattern and have not yet been seen on a bill.
+
 ## Acceptance (applies to the preprocessing work through the API work and the chat-service work)
 - No billable SDK call without a `UsageEvent`; a unit test fakes the SDK and asserts the meter fired.
 - The per-document cost is visible in the API before the UI exists.

@@ -206,7 +206,7 @@ internal static class LineFallbackReader
             var boxes = words.Select(w => Geometry.Box(w.Word.Polygon!)).ToList();
             var polygon = Geometry.Rectangle(boxes.Min(b => b.MinX), boxes.Min(b => b.MinY), boxes.Max(b => b.MaxX), boxes.Max(b => b.MaxY));
             cells.Add((CanonicalComparer.NormalizeText(columns[index].Header),
-                new SourceCell(text, words[0].Word.Page, polygon, null, null, words.Min(w => w.Word.Confidence))));
+                new SourceCell(text, words[0].Word.Page, polygon, null, null, WordConfidence.Min(words.Select(w => w.Word)))));
         }
 
         var row = new SourceRow { Text = string.Join(" ", cells.Select(c => c.Cell.Text)), Label = cells.FirstOrDefault().Cell, Origin = "lineFallback" };

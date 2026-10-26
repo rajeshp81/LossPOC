@@ -19,7 +19,7 @@ export function DocumentScreen() {
   const { documentId } = useParams({ from: "/documents/$documentId" });
   const doc = useDocument(documentId);
   const me = useMe();
-  const audit = useDocumentAudit(documentId, me.data?.canReview ?? false);
+  const audit = useDocumentAudit(documentId, me.data?.canRead ?? me.data?.canReview ?? false);
   const width = useWidth();
   const setContextCost = useUi((s) => s.setContextCost);
   const [view, setView] = useState<"adjusted" | "reported">("adjusted");
@@ -54,7 +54,7 @@ export function DocumentScreen() {
     >
       <div className="doc-head">
         <RoutingBadge routing={{ tier: d.routing?.tier, badge: d.routing?.badge, formatRef: d.formatRef, formatStatus: d.routing?.formatStatus, modelCalls: d.routing?.modelCalls }} />
-        <span>Valued {proseDate(d.document.valuationDate)}</span>
+        <span>Valued {proseDate(d.document.valuationDate)}{d.document.valuationDateSource === "submission" ? " (as stated by the submitter)" : ""}</span>
         <span>Revision {d.revision}{overrideCount > 0 ? ` — ${overrideCount} override${overrideCount === 1 ? "" : "s"}` : ""}</span>
         {view === "reported" ? <span className="chip chip--learned">Showing as reported (before overrides)</span> : null}
         <CostLine usd={d.cost?.costUsd ?? null} pages={d.cost?.pages || null} modelCalls={d.cost?.llmCalls ?? d.routing?.modelCalls ?? 0} lines={d.cost?.breakdown} label="Document cost" />
@@ -65,6 +65,7 @@ export function DocumentScreen() {
         <>
           <Workbench doc={d} overrides={overrides} focusPath={focusPath} />
           <RulesDock doc={d} onOpen={(r) => setFocusPath({ path: r.affectedFields.find((f) => !f.includes("*"))!, nonce: Date.now() })} />
+          <KeptRowsPanel doc={d} />
         </>
       )}
     </Page>
@@ -172,6 +173,43 @@ function RulesDock({ doc, onOpen }: { doc: DocumentResult; onOpen: (r: RuleRow) 
   );
 }
 
+/** ADR 0020 amendment: rows of another line of business, per policy; listed with the reason, never in claims or totals. */
+function KeptRowsPanel({ doc }: { doc: DocumentResult }) {
+  const total = LEDGER_COLUMNS.find((c) => c.id === "total.incurred")!;
+  const periods = doc.document.policyPeriods.map((p, i) => ({ p, i })).filter(({ p }) => (p.keptRows?.length ?? 0) > 0);
+  if (periods.length === 0) return null;
+  const count = periods.reduce((n, { p }) => n + p.keptRows!.length, 0);
+  return (
+    <section className="kept-rows lr-panel" aria-labelledby="kept-rows-title">
+      <h2 id="kept-rows-title">Rows of other lines kept, not extracted ({count})</h2>
+      <p className="lr-meta">Listed and counted. They are not claims: no metric, total or quote payload includes them.</p>
+      {periods.map(({ p, i }) => (
+        <table key={i} className="lr-table">
+          <caption>Policy {p.policyNumber ?? "—"}</caption>
+          <thead>
+            <tr>
+              <th scope="col">Claim</th>
+              <th scope="col">Injury date</th>
+              <th scope="col">Reason</th>
+              <th scope="col" className="num">Total incurred</th>
+            </tr>
+          </thead>
+          <tbody>
+            {p.keptRows!.map((c, j) => (
+              <tr key={j}>
+                <td>{c.claimNumber ?? "—"}</td>
+                <td>{isoDate(c.dateOfInjury)}</td>
+                <td>{c.keptReason ?? "kept"}</td>
+                <td className="num">{cellText(c, total)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ))}
+    </section>
+  );
+}
+
 /** Below 768px: a read-only claims list and the failing rules (brief 11 §5). */
 function SmallSummary({ doc }: { doc: DocumentResult }) {
   const total = LEDGER_COLUMNS.find((c) => c.id === "total.incurred")!;
@@ -191,6 +229,7 @@ function SmallSummary({ doc }: { doc: DocumentResult }) {
           </ul>
         </section>
       ))}
+      <KeptRowsPanel doc={doc} />
       <h2>Failing rules</h2>
       <ul className="small-summary__list">
         {doc.ruleOutcomes.filter((r) => r.status === "fail").map((r, i) => <li key={i}><strong>{r.ruleId}</strong> {r.message}</li>)}

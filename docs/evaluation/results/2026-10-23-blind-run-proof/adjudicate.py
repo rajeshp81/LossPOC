@@ -1,9 +1,13 @@
 """Scripted adjudication for the brief-14 proof, following blind-run.md section 8 on adjudication.xlsx, as the evaluator would
 in Excel. The generator's truth says which document printed each claim. For a claim printed on a run document, the
 script picks that Document; every decision is left blank, so the stated defaults apply: archive-correct once a
-document is chosen, else exclude. Run from the repository root: python adjudicate.py <WORK>."""
-import json, os, re, sys
+document is chosen, else exclude (eval truth then refuses the unattributed rows unless --accept-defaults). Run from the
+repository root: python adjudicate.py <WORK>. Blind results are under <WORK>/blind/ (brief 30 item 26); CORPUS_V3 (default
+eval-runs/corpus-v3) may point at another checkout's corpus."""
+import json, os, re, sys, warnings
 from datetime import date, datetime
+
+warnings.filterwarnings('ignore', category=UserWarning, module='openpyxl')  # the dropped drop-down validations (see README); keeps local paths out of the log
 
 import openpyxl
 
@@ -16,17 +20,18 @@ source = {  # fixture file -> corpus-v3 document it was copied from
     'Notional Workers Comp Exchange/claims-export.xlsx': 'c4-001-xlsx', 'Placeholder Assurance Co/claims.csv': 'c5-001-csv',
 }
 manifest = json.load(open(os.path.join(work, 'corpus', 'manifest.json')))
-ran = {f[:-5] for f in os.listdir(os.path.join(work, 'results', 'build', 'docs'))}
+ran = {f[:-5] for f in os.listdir(os.path.join(work, 'blind', 'results', 'build', 'docs'))}
+corpus_v3 = os.environ.get('CORPUS_V3', os.path.join(repo, 'eval-runs', 'corpus-v3'))
 digits = lambda s: re.sub(r'\D', '', str(s))
 owner = {}  # (date of injury, claim digits) -> file of a run document that printed it
 for e in manifest['entries']:
     if e['id'] in ran and e['file'] in source:
-        truth = json.load(open(os.path.join(repo, 'eval-runs', 'corpus-v3', 'truth', source[e['file']] + '.json')))
+        truth = json.load(open(os.path.join(corpus_v3, 'truth', source[e['file']] + '.json')))
         for p in truth['document']['policyPeriods']:
             for c in p['claims']:
                 owner[(c['dateOfInjury'], digits(c['claimNumber']))] = e['file']
 
-path = os.path.join(work, 'align', 'build', 'adjudication.xlsx')
+path = os.path.join(work, 'blind', 'align', 'build', 'adjudication.xlsx')
 wb = openpyxl.load_workbook(path)
 ws = wb['Adjudication']
 counts = {}

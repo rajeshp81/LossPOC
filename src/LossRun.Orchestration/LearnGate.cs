@@ -28,7 +28,13 @@ public sealed class LearnGate : TaskEntity<LearnGateState>
     public const string EntityName = nameof(LearnGate);
     public const int DefaultSlots = 3;
     public static readonly EntityInstanceId Id = new(EntityName, "learn");
-    public static readonly TimeSpan Lease = TimeSpan.FromMinutes(15);
+    /// <summary>
+    /// Brief 30 item 33: a slot is reclaimed only after the longest a learn activity can run (host.json functionTimeout, 30 min) plus a
+    /// margin, so a live learn never loses its slot to a second one. <c>Learn__LeaseMinutes</c> (app setting) overrides; read in the entity.
+    /// </summary>
+    public static readonly TimeSpan DefaultLease = TimeSpan.FromMinutes(35);
+
+    public static TimeSpan Lease => int.TryParse(Environment.GetEnvironmentVariable("Learn__LeaseMinutes"), out var m) && m > 0 ? TimeSpan.FromMinutes(m) : DefaultLease;
     public static readonly TimeSpan RetryEvery = TimeSpan.FromSeconds(10);
 
     /// <summary>Slots from <c>Learn__MaxConcurrent</c> (app setting), default 3; read in the entity, never in an orchestrator.</summary>

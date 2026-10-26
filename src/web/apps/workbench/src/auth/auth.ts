@@ -54,15 +54,25 @@ export const useAuth = create<AuthState>((set) => ({
   },
 }));
 
-let entraToken: (() => Promise<string>) | null = null;
+let entraToken: ((forceRefresh: boolean) => Promise<string>) | null = null;
+let entraInteractive: (() => Promise<void>) | null = null;
 
-/** Registered by msal.ts when VITE_AUTH=entra. */
-export function setEntraTokenSource(source: () => Promise<string>) {
+/**
+ * Registered by msal.ts when VITE_AUTH=entra: the silent token source (forceRefresh bypasses the cache) and the
+ * interactive fallback (a redirect to sign in), used after a 401 the refreshed token did not cure (brief 24 step 1).
+ */
+export function setEntraTokenSource(source: (forceRefresh: boolean) => Promise<string>, interactive?: () => Promise<void>) {
   entraToken = source;
+  entraInteractive = interactive ?? null;
 }
 
-export async function authorizationHeader(): Promise<Record<string, string>> {
-  if (AUTH_MODE === "entra" && entraToken) return { Authorization: `Bearer ${await entraToken()}` };
+/** Entra mode: the API answered 401 twice (cached then refreshed token): sign in again. */
+export async function signInAgain(): Promise<void> {
+  await entraInteractive?.();
+}
+
+export async function authorizationHeader(forceRefresh = false): Promise<Record<string, string>> {
+  if (AUTH_MODE === "entra" && entraToken) return { Authorization: `Bearer ${await entraToken(forceRefresh)}` };
   if (AUTH_MODE === "mock") return { "X-Mock-Role": useAuth.getState().mockRole };
   const basic = useAuth.getState().basic;
   return basic ? { Authorization: `Basic ${basic}` } : {};

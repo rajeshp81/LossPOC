@@ -20,14 +20,17 @@ export async function initEntra(): Promise<void> {
     await app.loginRedirect({ scopes: [ENTRA.scope] });
     return;
   }
-  setEntraTokenSource(async () => {
-    try {
-      return (await app!.acquireTokenSilent({ scopes: [ENTRA.scope], account: account! })).accessToken;
-    } catch (e) {
-      if (e instanceof InteractionRequiredAuthError) await app!.acquireTokenRedirect({ scopes: [ENTRA.scope], account: account! });
-      throw e;
-    }
-  });
+  setEntraTokenSource(
+    async (forceRefresh) => {
+      try {
+        return (await app!.acquireTokenSilent({ scopes: [ENTRA.scope], account: account!, forceRefresh })).accessToken;
+      } catch (e) {
+        if (e instanceof InteractionRequiredAuthError) await app!.acquireTokenRedirect({ scopes: [ENTRA.scope], account: account! });
+        throw e;
+      }
+    },
+    () => app!.acquireTokenRedirect({ scopes: [ENTRA.scope], account: account! }),
+  );
 }
 
 export async function signOutEntra(): Promise<void> {

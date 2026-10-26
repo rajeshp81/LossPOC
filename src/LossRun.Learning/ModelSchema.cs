@@ -16,7 +16,8 @@ namespace LossRun.Learning;
 public static class ModelSchema
 {
     /// <summary>Spec properties written by code, never by the model.</summary>
-    public static readonly string[] PipelineOwned = ["specSchema", "formatId", "version", "fileKind", "createdBy", "createdAt", "reviewedBy", "supersedes", "fingerprint", "learning"];
+    public static readonly string[] PipelineOwned = ["specSchema", "formatId", "version", "fileKind", "createdBy", "createdAt", "reviewedBy", "supersedes", "fingerprint", "learning",
+        "carrierNames"]; // brief 35 Answers 2: other legal names of the carrier, added by a reviewer
 
     private static readonly string[] Unsupported = ["pattern", "format", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minItems", "maxItems", "minLength",
         "maxLength", "$schema", "$id", "title", "specVersion", "default"];
